@@ -49,6 +49,13 @@ export interface ShopProfile {
   closed_days?: string[];
   logo_url?: string;
   banner_url?: string;
+  apm_enabled?: boolean;
+  apm_machine_type?: string[] | string | null;
+  apm_printer_configs?: Record<string, string>;
+  apm_page_prices?: Record<string, number>;
+  software_service_enabled?: boolean;
+  payment_method_config?: string;
+  shop_code?: string;
   created_at?: string;
 }
 
@@ -140,6 +147,8 @@ export interface PrintJob {
   completed_at?: string;
 }
 
+export type PrintOrderSource = 'self_service' | 'counter';
+
 export interface ShopPricing {
   id: string;
   shop_id: string;
@@ -178,6 +187,7 @@ export type OrderStatus = 'Received' | 'In Queue' | 'Printing' | 'Partially Prin
 
 export interface PrintOrder {
   id: string;
+  order_source?: PrintOrderSource | null;
   order_number: string;
   user_id: string;
   user_name?: string;

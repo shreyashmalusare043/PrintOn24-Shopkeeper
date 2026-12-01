@@ -31,6 +31,12 @@ import {
 } from '@/components/ui/dialog';
 import { toast } from 'sonner';
 import { useShopkeeper } from '@/contexts/ShopkeeperContext';
+import {
+  cancelQueuedPrintJobs,
+  createPrintOn24JobName,
+  fetchLocalPrinterAlertSnapshot,
+  findBlockingPrinterAlert,
+} from '@/services/localPrinterAlerts';
 import { shopkeeperApi } from '@/services/shopkeeperApi';
 import { localPrintAgent } from '@/services/localPrintAgent';
 import type { PrintOrder, ShopPrinter } from '@/types/shopkeeper';
@@ -163,6 +169,8 @@ export const GoForPrintPage: React.FC = () => {
   const handleOneClickPrint = async (order: PrintOrder, matchedPrinter: ShopPrinter) => {
     if (!user?.shop_id) return;
     setPrintingOrderId(order.id);
+    const jobName = createPrintOn24JobName(order.id, 'go-for-print');
+    let dispatchStartedAt: number | null = null;
 
     toast.info(`Spooling job to ${matchedPrinter.name}...`, {
       description: `${order.config_copies} copies • ${order.config_page_size} • ${order.config_print_type} • ${order.config_sides}`,
@@ -170,14 +178,64 @@ export const GoForPrintPage: React.FC = () => {
 
     try {
       const activePcId = currentPc?.id || order.target_pc_id || pcs[0]?.id || 'pc_01';
+      const beforeDispatchSnapshot = await fetchLocalPrinterAlertSnapshot();
+      const beforeDispatchAlert = findBlockingPrinterAlert(
+        beforeDispatchSnapshot,
+        matchedPrinter.name
+      );
+      if (beforeDispatchAlert) {
+        const cancellation = await cancelQueuedPrintJobs(matchedPrinter.name, order.id, []);
+        const canceledCount = cancellation.jobs.filter((job) => job.removedFromQueue).length;
+        throw new Error(
+          `${matchedPrinter.name} has an active alert: ${beforeDispatchAlert.message}. ${canceledCount} queued PrintOn24 job(s) canceled; order remains in the live queue.`
+        );
+      }
 
       const result = await shopkeeperApi.executeDirectOneClickPrint({
         order,
         matchedPrinter,
         pcId: activePcId,
+        jobName,
+        deferOrderCompletion: true,
       });
 
       if (result.success) {
+        dispatchStartedAt = Date.now();
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        const afterDispatchSnapshot = await fetchLocalPrinterAlertSnapshot();
+        const dispatchAlert = findBlockingPrinterAlert(
+          afterDispatchSnapshot,
+          matchedPrinter.name,
+          dispatchStartedAt
+        );
+        if (dispatchAlert) {
+          let cancellationMessage: string;
+          try {
+            const cancellation = await cancelQueuedPrintJobs(
+              matchedPrinter.name,
+              order.id,
+              [jobName]
+            );
+            const canceledJob = cancellation.jobs.find((job) => job.jobName === jobName);
+            cancellationMessage = canceledJob?.removedFromQueue
+              ? 'The pending Windows spooler job was canceled.'
+              : 'Windows could not confirm job cancellation; verify the page before retrying.';
+          } catch (error) {
+            cancellationMessage = `Windows queue cancellation failed: ${error instanceof Error ? error.message : 'unknown agent error'}. Verify the page before retrying.`;
+          }
+          await shopkeeperApi.updateOrderStatus(order.id, 'In Queue');
+          setOrders((previous) =>
+            previous.map((item) =>
+              item.id === order.id ? { ...item, order_status: 'In Queue' } : item
+            )
+          );
+          toast.error(`Printer alert: ${dispatchAlert.message}`, {
+            description: `${cancellationMessage} Order returned to the live queue.`,
+          });
+          return;
+        }
+
+        await shopkeeperApi.updateOrderStatus(order.id, 'Completed', 'Completed');
         const completedAt = new Date().toISOString();
         // Optimistically update local order state
         setOrders((prev) =>
@@ -202,6 +260,19 @@ export const GoForPrintPage: React.FC = () => {
         });
       }
     } catch (err: any) {
+      if (dispatchStartedAt !== null) {
+        try {
+          await cancelQueuedPrintJobs(matchedPrinter.name, order.id, [jobName]);
+          await shopkeeperApi.updateOrderStatus(order.id, 'In Queue');
+          setOrders((previous) =>
+            previous.map((item) =>
+              item.id === order.id ? { ...item, order_status: 'In Queue' } : item
+            )
+          );
+        } catch (recoveryError) {
+          console.error('Could not return the interrupted Go For Print order to its queue:', recoveryError);
+        }
+      }
       toast.error('Printing error', {
         description: err?.message || 'Failed to dispatch to physical printer.',
       });

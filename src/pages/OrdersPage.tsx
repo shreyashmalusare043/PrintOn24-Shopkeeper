@@ -1,11 +1,25 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useShopkeeper } from '@/contexts/ShopkeeperContext';
 import { localPrintAgent } from '@/services/localPrintAgent';
+import {
+  cancelQueuedPrintJobs,
+  createPrintOn24JobName,
+  fetchLocalPrinterAlertSnapshot,
+  findBlockingPrinterAlert,
+  type LocalPrinterAlertSnapshot,
+} from '@/services/localPrinterAlerts';
 import { loadDocument, parsePageRange, renderDocumentToPrintDataUrl } from '@/services/pdfViewerService';
 import { shopkeeperApi } from '@/services/shopkeeperApi';
 import { supabase } from '@/services/supabase';
-import type { DynamicPaperType, OrderStatus, PrintOrder, ShopPricing, ShopPrinter } from '@/types/shopkeeper';
+import type {
+  DynamicPaperType,
+  OrderStatus,
+  PrintOrder,
+  PrintOrderSource,
+  ShopPricing,
+  ShopPrinter,
+} from '@/types/shopkeeper';
 
 const isPhysicalPrinter = (name: string): boolean => {
   const lower = name.toLowerCase();
@@ -92,7 +106,9 @@ import {
 } from '@/components/ui/popover';
 import { usePrintQueueControl } from '@/hooks/usePrintQueueControl';
 import type { PrintedSegment } from '@/types/shopkeeper';
+import { isApmOnlyShop } from '@/utils/apm';
 import { buildCollatedPrintRuns } from '@/utils/collatedPrintRuns';
+import { getApmPaymentStatusLabel, getOrderSourceForQueueMode } from '@/utils/orderQueue';
 import { computeDocumentPageStatuses, getUnprintedSubRanges } from '@/utils/printRangeUtils';
 import { isDuplexPrint, normalizePrintSides } from '@/utils/printSides';
 
@@ -100,11 +116,21 @@ type OrderPreviewData = NonNullable<Awaited<ReturnType<typeof shopkeeperApi.getO
 
 export const OrdersPage: React.FC = () => {
   const navigate = useNavigate();
-  const { user, selectedPcId, setSelectedPcId, pcs, t, realPrinters } = useShopkeeper();
+  const location = useLocation();
+  const { user, shop, selectedPcId, setSelectedPcId, pcs, t, realPrinters } = useShopkeeper();
+  const queueFilter = new URLSearchParams(location.search).get('queue');
+  const orderSourceFilter: PrintOrderSource | undefined = getOrderSourceForQueueMode(queueFilter);
+  const isApmQueue = queueFilter === 'apm';
+  const showOnlinePaymentStatus = isApmQueue || isApmOnlyShop(shop);
 
   const [orders, setOrders] = useState<PrintOrder[]>([]);
   const [recentHistoryOrders, setRecentHistoryOrders] = useState<PrintOrder[]>([]);
   const [loading, setLoading] = useState(true);
+  const orderFetchSequence = useRef(0);
+  const historyFetchSequence = useRef(0);
+  const orderScopeKey = JSON.stringify([user?.shop_id, selectedPcId, location.search]);
+  const currentOrderScope = useRef(orderScopeKey);
+  currentOrderScope.current = orderScopeKey;
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'All' | 'Active' | 'Completed' | 'Cancelled'>('Active');
   const [vipFilterActive, setVipFilterActive] = useState(false);
@@ -220,27 +246,47 @@ export const OrdersPage: React.FC = () => {
 
   const fetchOrders = async () => {
     if (!user?.shop_id) return;
+    const requestId = ++orderFetchSequence.current;
+    const requestScope = orderScopeKey;
     setLoading(true);
     try {
-      const data = await shopkeeperApi.getLiveOrders(user.shop_id, selectedPcId);
-      setOrders(data);
-    } catch {
-      toast.error('Failed to load orders');
+      const data = await shopkeeperApi.getLiveOrders(user.shop_id, selectedPcId, orderSourceFilter);
+      if (requestId === orderFetchSequence.current && requestScope === currentOrderScope.current) {
+        setOrders(data);
+      }
+    } catch (error) {
+      if (requestId === orderFetchSequence.current && requestScope === currentOrderScope.current) {
+        toast.error(error instanceof Error ? error.message : 'Failed to load orders');
+      }
     } finally {
-      setLoading(false);
+      if (requestId === orderFetchSequence.current && requestScope === currentOrderScope.current) {
+        setLoading(false);
+      }
     }
   };
 
   const fetchRecentHistoryOrders = async () => {
     if (!user?.shop_id) return;
+    const requestId = ++historyFetchSequence.current;
+    const requestScope = orderScopeKey;
     try {
-      const data = await shopkeeperApi.getRecentHistoryOrders(user.shop_id);
-      setRecentHistoryOrders(data);
+      const data = await shopkeeperApi.getRecentHistoryOrders(user.shop_id, orderSourceFilter);
+      if (requestId === historyFetchSequence.current && requestScope === currentOrderScope.current) {
+        setRecentHistoryOrders(data);
+      }
     } catch (err) {
-      console.error('Failed to load recent order history:', err);
-      toast.error('Failed to load recent order history');
+      if (requestId === historyFetchSequence.current && requestScope === currentOrderScope.current) {
+        console.error('Failed to load recent order history:', err);
+        toast.error('Failed to load recent order history');
+      }
     }
   };
+
+  useLayoutEffect(() => {
+    setOrders([]);
+    setRecentHistoryOrders([]);
+    setLoading(true);
+  }, [orderScopeKey]);
 
   useEffect(() => {
     fetchSettings();
@@ -254,11 +300,13 @@ export const OrdersPage: React.FC = () => {
     });
 
     return () => {
+      orderFetchSequence.current++;
+      historyFetchSequence.current++;
       if (sub && typeof sub.unsubscribe === 'function') {
         sub.unsubscribe();
       }
     };
-  }, [user?.shop_id, selectedPcId]);
+  }, [user?.shop_id, selectedPcId, location.search]);
 
   // Strict Shop-Specific VIP order check (Must belong to current shop and have valid membership)
   const isVipOrder = (ord: PrintOrder): boolean => {
@@ -646,6 +694,48 @@ export const OrdersPage: React.FC = () => {
       toast.loading(`Printing ${segmentPlans.length} compatible segment(s)...`, { id: toastId });
 
       const newlyPrinted: PrintedSegment[] = [];
+      const dispatchedChunks = new Map<
+        string,
+        {
+          docId: string;
+          docName: string;
+          pageRange: string;
+          pageNumbers: number[];
+          printerName: string;
+        }
+      >();
+      const cancelDispatchedJobs = async (printerName: string) => {
+        const jobNames = [...dispatchedChunks.entries()]
+          .filter(([, chunk]) => chunk.printerName === printerName)
+          .map(([jobName]) => jobName);
+        if (jobNames.length === 0) return new Set<string>();
+
+        const cancellation = await cancelQueuedPrintJobs(printerName, ord.id, jobNames);
+        const canceledJobNames = new Set<string>();
+        for (const canceledJob of cancellation.jobs) {
+          if (!canceledJob.removedFromQueue) continue;
+          const chunk = dispatchedChunks.get(canceledJob.jobName);
+          if (!chunk) continue;
+          canceledJobNames.add(canceledJob.jobName);
+          const canceledPages = new Set(chunk.pageNumbers.map(String));
+          for (let index = newlyPrinted.length - 1; index >= 0; index -= 1) {
+            const printedSegment = newlyPrinted[index];
+            if (
+              printedSegment.doc_id === chunk.docId &&
+              canceledPages.has(String(printedSegment.page_range))
+            ) {
+              newlyPrinted.splice(index, 1);
+            }
+          }
+          pendingSegments.push({
+            docName: chunk.docName,
+            pageRange: chunk.pageRange,
+            reason: 'Printer alert: queued Windows print job canceled by PrintOn24.',
+            pagesCount: chunk.pageNumbers.length,
+          });
+        }
+        return canceledJobNames;
+      };
 
       // Confirm manual duplex jobs first so dialog state is never shared by concurrent tasks.
       const plansToDispatch: typeof segmentPlans = [];
@@ -739,8 +829,56 @@ export const OrdersPage: React.FC = () => {
           }
 
           printQueue.update(plan.docName, pageNums[0], `Sending page ${pageNums[0]} to ${plan.printer.name}...`);
+          let beforeDispatchSnapshot: LocalPrinterAlertSnapshot;
+          try {
+            beforeDispatchSnapshot = await fetchLocalPrinterAlertSnapshot();
+          } catch (error) {
+            const reason =
+              error instanceof Error
+                ? `Could not verify ${plan.printer.name} driver status before printing: ${error.message}`
+                : `Could not verify ${plan.printer.name} driver status before printing.`;
+            pendingSegments.push({
+              docName: plan.docName,
+              pageRange,
+              reason,
+              pagesCount: pageNums.length,
+            });
+            cancelled = true;
+            nextChunkIndex = chunkIndex + 1;
+            break;
+          }
+
+          const beforeDispatchAlert = findBlockingPrinterAlert(beforeDispatchSnapshot, plan.printer.name);
+          if (beforeDispatchAlert) {
+            try {
+              await cancelDispatchedJobs(plan.printer.name);
+            } catch (error) {
+              pendingSegments.push({
+                docName: plan.docName,
+                pageRange,
+                reason: `Printer alert: ${beforeDispatchAlert.message}. Could not cancel earlier Windows queue jobs: ${error instanceof Error ? error.message : 'unknown agent error'}. Verify output before retrying.`,
+                pagesCount: pageNums.length,
+              });
+              cancelled = true;
+              nextChunkIndex = chunkIndex + 1;
+              break;
+            }
+            pendingSegments.push({
+              docName: plan.docName,
+              pageRange,
+              reason: `Printer alert: ${beforeDispatchAlert.message}`,
+              pagesCount: pageNums.length,
+            });
+            cancelled = true;
+            nextChunkIndex = chunkIndex + 1;
+            break;
+          }
+
+          const dispatchStartedAt = Date.now();
+          const printJobName = createPrintOn24JobName(ord.id, `${plan.docId}-${pageRange}`);
           const res = await localPrintAgent.dispatchPrintJob({
             orderId: ord.id,
+            jobName: printJobName,
             shopId: ord.shop_id,
             pcId: plan.printer.pc_id || ord.target_pc_id || selectedPcId || '',
             printerId: plan.printer.id,
@@ -776,6 +914,69 @@ export const OrdersPage: React.FC = () => {
               pagesCount: pageNums.length,
             });
           } else {
+            dispatchedChunks.set(printJobName, {
+              docId: plan.docId,
+              docName: plan.docName,
+              pageRange,
+              pageNumbers: pageNums,
+              printerName: plan.printer.name,
+            });
+            await new Promise((resolve) => window.setTimeout(resolve, 1500));
+            let afterDispatchSnapshot: LocalPrinterAlertSnapshot;
+            try {
+              afterDispatchSnapshot = await fetchLocalPrinterAlertSnapshot();
+            } catch (error) {
+              pendingSegments.push({
+                docName: plan.docName,
+                pageRange,
+                reason:
+                  error instanceof Error
+                    ? `Print was sent, but ${plan.printer.name} driver status could not be verified: ${error.message}`
+                    : `Print was sent, but ${plan.printer.name} driver status could not be verified.`,
+                pagesCount: pageNums.length,
+              });
+              cancelled = true;
+              nextChunkIndex = chunkIndex + 1;
+              break;
+            }
+
+            const dispatchAlert = findBlockingPrinterAlert(
+              afterDispatchSnapshot,
+              plan.printer.name,
+              dispatchStartedAt
+            );
+            if (dispatchAlert) {
+              let cancellationReason = '';
+              let canceledJobNames = new Set<string>();
+              try {
+                canceledJobNames = await cancelDispatchedJobs(plan.printer.name);
+                cancellationReason = canceledJobNames.size > 0
+                  ? `${canceledJobNames.size} Windows spooler job(s) canceled.`
+                  : 'Windows could not confirm spooler cancellation; verify output before retrying.';
+              } catch (error) {
+                cancellationReason = `Windows spooler cancellation failed: ${error instanceof Error ? error.message : 'unknown agent error'}. Verify output before retrying.`;
+              }
+              if (!canceledJobNames.has(printJobName)) {
+                pendingSegments.push({
+                  docName: plan.docName,
+                  pageRange,
+                  reason: `Printer alert during printing: ${dispatchAlert.message} ${cancellationReason}`,
+                  pagesCount: pageNums.length,
+                });
+              } else {
+                const currentPending = pendingSegments.find(
+                  (segment) =>
+                    segment.docName === plan.docName && segment.pageRange === pageRange
+                );
+                if (currentPending) {
+                  currentPending.reason = `Printer alert during printing: ${dispatchAlert.message} ${cancellationReason}`;
+                }
+              }
+              cancelled = true;
+              nextChunkIndex = chunkIndex + 1;
+              break;
+            }
+
             const printedAt = new Date().toISOString();
             pageNums.forEach((pageNum) => {
               newlyPrinted.push({
@@ -1502,19 +1703,26 @@ export const OrdersPage: React.FC = () => {
 
     setClearingAllPrints(true);
     try {
-      const { data: shopOrders, error: selectError } = await supabase
+      let shopOrdersQuery = supabase
         .from('print_orders')
         .select('id, order_status')
         .eq('shop_id', user.shop_id);
+      if (orderSourceFilter) {
+        shopOrdersQuery = shopOrdersQuery.eq('order_source', orderSourceFilter);
+      }
+      const { data: shopOrders, error: selectError } = await shopOrdersQuery;
       if (selectError) throw selectError;
 
-      const { data: persistedHistory, error: historyError } = await supabase
+      let historyQuery = supabase
         .from('print_orders')
         .select('*')
         .eq('shop_id', user.shop_id)
         .in('order_status', ['Completed', 'Dismissed'])
-        .order('completed_at', { ascending: false })
-        .limit(100);
+        .order('completed_at', { ascending: false });
+      if (orderSourceFilter) {
+        historyQuery = historyQuery.eq('order_source', orderSourceFilter);
+      }
+      const { data: persistedHistory, error: historyError } = await historyQuery.limit(100);
       if (historyError) throw historyError;
 
       const historyIds = new Set((persistedHistory || []).map((order) => order.id));
@@ -1671,7 +1879,11 @@ export const OrdersPage: React.FC = () => {
             {t('orders')}
           </h1>
           <p className="text-xs text-muted-foreground font-sans">
-            Direct queue processing, file inspection, and one-click direct hardware printing.
+            {orderSourceFilter === 'self_service'
+              ? 'Showing APM Service / Self Service orders only.'
+              : orderSourceFilter === 'counter'
+                ? 'Showing Counter orders only.'
+                : 'Direct queue processing, file inspection, and one-click direct hardware printing.'}
           </p>
         </div>
 
@@ -1951,9 +2163,13 @@ export const OrdersPage: React.FC = () => {
                   </tr>
                 ) : (
                   sortedFilteredOrders.map((ord) => {
+                    const paymentCompleted = ord.payment_status?.toLowerCase() === 'completed';
                     const isOnlinePaid =
-                      (ord.payment_method === 'Online' || ord.payment_method === 'UPI') &&
-                      ord.payment_status === 'Completed';
+                      (showOnlinePaymentStatus ||
+                        ['online', 'upi', 'razorpay', 'payu'].some((method) =>
+                          ord.payment_method?.toLowerCase().includes(method)
+                        )) &&
+                      paymentCompleted;
                     const isVip = isVipOrder(ord);
                     const isIncomplete = isIncompleteOrder(ord);
                     const isPinned = pinnedOrderIds.includes(ord.id);
@@ -2063,7 +2279,17 @@ export const OrdersPage: React.FC = () => {
                         {/* Status Column: Online Paid vs Pay on Counter + Order Status */}
                         <td className="py-3 px-4 whitespace-nowrap">
                           <div className="flex flex-col gap-1 items-start">
-                            {isOnlinePaid ? (
+                            {showOnlinePaymentStatus ? (
+                              <span
+                                className={`px-2 py-0.5 text-[10px] font-bold rounded-full border ${
+                                  paymentCompleted
+                                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30'
+                                }`}
+                              >
+                                {getApmPaymentStatusLabel(ord.payment_status)}
+                              </span>
+                            ) : isOnlinePaid ? (
                               <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">
                                 Online Paid
                               </span>

@@ -18,6 +18,7 @@ import {
   QrCode,
   Radio,
   RotateCcw,
+  ScanLine,
   Settings,
   ShieldCheck,
   Sliders,
@@ -26,8 +27,8 @@ import {
   Sun,
   Users,
 } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
-import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
+import React, { useEffect, useRef, useState } from 'react';
+import { Link, Navigate, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { GoForPrintModal } from '@/components/modals/GoForPrintModal';
 import { Button } from '@/components/ui/button';
@@ -50,7 +51,15 @@ import {
 import { Sheet, SheetContent, SheetTrigger } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
 import { useShopkeeper } from '@/contexts/ShopkeeperContext';
+import {
+  fetchLocalPrinterAlertSnapshot,
+  isAlertForPrinter,
+  isBlockingPrinterAlert,
+  type LocalPrinterAlert,
+} from '@/services/localPrinterAlerts';
+import { shopkeeperApi } from '@/services/shopkeeperApi';
 import type { LanguageCode } from '@/types/shopkeeper';
+import { isApmOnlyShop, normalizeApmMachineTypes } from '@/utils/apm';
 
 interface NavItem {
   to: string;
@@ -75,11 +84,20 @@ interface NavItem {
   icon: React.ComponentType<{ className?: string }>;
 }
 
+interface PrinterAlertCard extends LocalPrinterAlert {
+  id: string;
+}
+
+const isPrinterAlertCardDismissed = (id: string) =>
+  sessionStorage.getItem(`printer-alert-dismissed:${id}`) === 'true';
+
 const navItems: NavItem[] = [
   { to: '/dashboard', labelKey: 'dashboard', icon: LayoutDashboard },
   { to: '/orders', labelKey: 'orders', icon: FileText },
   { to: '/qr-pc', labelKey: 'qrPc', icon: QrCode },
   { to: '/printers', labelKey: 'printers', icon: Sliders },
+  { to: '/printer-alerts', label: 'Printer Alerts', icon: AlertTriangle },
+  { to: '/apm-services', label: 'APM Services', icon: ScanLine },
   { to: '/pricing-config', labelKey: 'pricing', icon: DollarSign },
   { to: '/memberships', labelKey: 'memberships', icon: Users },
   { to: '/feedback', labelKey: 'feedback', icon: MessageSquare },
@@ -122,6 +140,12 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [updatingShopStatus, setUpdatingShopStatus] = useState(false);
+  const [printerAlertCards, setPrinterAlertCards] = useState<PrinterAlertCard[]>([]);
+  const seenPrinterAlertEvents = useRef(new Set<string>());
+  const handledApmAlertKeys = useRef(new Set<string>());
+  const reportedApmOfflineErrors = useRef(new Set<string>());
+  const printerAlertHistoryInitialized = useRef(false);
+  const printerAgentUnavailableLogged = useRef(false);
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -144,6 +168,158 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [user, navigate, logout]);
 
+  useEffect(() => {
+    seenPrinterAlertEvents.current.clear();
+    handledApmAlertKeys.current.clear();
+    reportedApmOfflineErrors.current.clear();
+    printerAlertHistoryInitialized.current = false;
+    printerAgentUnavailableLogged.current = false;
+    setPrinterAlertCards([]);
+    if (!user?.shop_id) return;
+
+    let disposed = false;
+    let requestInProgress = false;
+    const handleApmPrinterAlert = async (
+      snapshotMachineName: string,
+      alert: LocalPrinterAlert
+    ) => {
+      if (!isBlockingPrinterAlert(alert)) return;
+      const alertKey = `${snapshotMachineName}|${alert.printerName}|${alert.code}|${alert.detectedAt}`;
+      if (handledApmAlertKeys.current.has(alertKey)) return;
+      handledApmAlertKeys.current.add(alertKey);
+
+      try {
+        const apmServices = await shopkeeperApi.getApmServices(user.shop_id);
+        if (!apmServices.enabled) return;
+        const apmPrinterIds = new Set(Object.values(apmServices.printerConfigs));
+        if (apmPrinterIds.size === 0) return;
+
+        const apmPrinters = await shopkeeperApi.getApmPrinters(user.shop_id);
+        const printer = apmPrinters.find(
+          (configuredPrinter) =>
+            apmPrinterIds.has(configuredPrinter.id) &&
+            isAlertForPrinter(alert, configuredPrinter.name)
+        );
+        if (!printer || printer.status === 'offline' || printer.is_online === false) return;
+
+        const updated = await shopkeeperApi.updatePrinterConfig(printer.id, {
+          status: 'offline',
+          is_online: false,
+        });
+        if (!updated) {
+          throw new Error(`Could not mark APM printer "${printer.name}" offline.`);
+        }
+        reportedApmOfflineErrors.current.delete(alertKey);
+      } catch (error) {
+        handledApmAlertKeys.current.delete(alertKey);
+        if (!disposed && !reportedApmOfflineErrors.current.has(alertKey)) {
+          reportedApmOfflineErrors.current.add(alertKey);
+          toast.error(
+            error instanceof Error
+              ? `Could not set the APM printer offline: ${error.message}`
+              : 'Could not set the APM printer offline.'
+          );
+        }
+      }
+    };
+
+    const pollPrinterAlerts = async () => {
+      if (disposed || requestInProgress || document.visibilityState !== 'visible') return;
+      requestInProgress = true;
+      try {
+        const snapshot = await fetchLocalPrinterAlertSnapshot();
+        if (disposed) return;
+        printerAgentUnavailableLogged.current = false;
+
+        if (!printerAlertHistoryInitialized.current) {
+          snapshot.recentEvents.forEach((event) => {
+            seenPrinterAlertEvents.current.add(
+              `${snapshot.machineName}|${event.printerName}|${event.code}|${event.transition}|${event.occurredAt}`
+            );
+          });
+          printerAlertHistoryInitialized.current = true;
+          setPrinterAlertCards(
+            snapshot.activeAlerts.map((alert) => ({
+              ...alert,
+              id: `${snapshot.machineName}|${alert.printerName}|${alert.code}|${alert.detectedAt}`,
+            })).filter((alert) => !isPrinterAlertCardDismissed(alert.id))
+          );
+          await Promise.all(
+            snapshot.activeAlerts.map((alert) =>
+              handleApmPrinterAlert(snapshot.machineName, alert)
+            )
+          );
+          return;
+        }
+
+        await Promise.all(
+          snapshot.activeAlerts.map((alert) =>
+            handleApmPrinterAlert(snapshot.machineName, alert)
+          )
+        );
+
+        for (const event of [...snapshot.recentEvents].reverse()) {
+          const eventKey = `${snapshot.machineName}|${event.printerName}|${event.code}|${event.transition}|${event.occurredAt}`;
+          if (seenPrinterAlertEvents.current.has(eventKey)) continue;
+
+          seenPrinterAlertEvents.current.add(eventKey);
+          if (event.transition === 'active') {
+            const activeAlert = snapshot.activeAlerts.find(
+              (alert) =>
+                alert.code === event.code &&
+                isAlertForPrinter(alert, event.printerName)
+            );
+            if (activeAlert) {
+              const card = {
+                ...activeAlert,
+                id: `${snapshot.machineName}|${activeAlert.printerName}|${activeAlert.code}|${activeAlert.detectedAt}`,
+              };
+              if (!isPrinterAlertCardDismissed(card.id)) {
+                setPrinterAlertCards((previous) =>
+                  previous.some((item) => item.id === card.id) ? previous : [...previous, card]
+                );
+              }
+              await handleApmPrinterAlert(snapshot.machineName, activeAlert);
+            }
+          } else {
+            setPrinterAlertCards((previous) =>
+              previous.filter(
+                (card) =>
+                  card.code !== event.code ||
+                  !isAlertForPrinter(card, event.printerName)
+              )
+            );
+          }
+        }
+
+        while (seenPrinterAlertEvents.current.size > 100) {
+          const oldestEvent = seenPrinterAlertEvents.current.values().next().value;
+          if (!oldestEvent) break;
+          seenPrinterAlertEvents.current.delete(oldestEvent);
+        }
+      } catch (error) {
+        if (!disposed && !printerAgentUnavailableLogged.current) {
+          console.info('Local printer alert agent is unavailable on this workstation:', error);
+          printerAgentUnavailableLogged.current = true;
+        }
+      } finally {
+        requestInProgress = false;
+      }
+    };
+
+    void pollPrinterAlerts();
+    const interval = window.setInterval(() => void pollPrinterAlerts(), 1000);
+    window.addEventListener('focus', pollPrinterAlerts);
+    document.addEventListener('visibilitychange', pollPrinterAlerts);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', pollPrinterAlerts);
+      document.removeEventListener('visibilitychange', pollPrinterAlerts);
+    };
+  }, [user?.shop_id]);
+
   const handleLogout = () => {
     logout();
     navigate('/login');
@@ -163,6 +339,54 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const selectedPc = pcs.find((p) => p.id === selectedPcId);
+  const apmOnly = isApmOnlyShop(shop);
+  const hasApmService =
+    shop?.apm_enabled === true && normalizeApmMachineTypes(shop.apm_machine_type).length > 0;
+  const queueMode =
+    location.pathname === '/orders' ? new URLSearchParams(location.search).get('queue') : null;
+  const controlAccessValue =
+    queueMode === 'apm' ? 'queue:apm' : queueMode === 'counter' ? 'queue:counter' : selectedPcId;
+  const visibleNavItems = navItems.filter(
+    (item) =>
+      item.to !== '/apm-services' ||
+      hasApmService
+  ).filter((item) => !apmOnly || !['/pricing-config', '/memberships'].includes(item.to));
+
+  const handleControlAccessChange = (value: string) => {
+    setMobileOpen(false);
+    if (value === 'queue:apm') {
+      setSelectedPcId('all');
+      navigate('/orders?queue=apm');
+      return;
+    }
+    if (value === 'queue:counter') {
+      setSelectedPcId('all');
+      navigate('/orders?queue=counter');
+      return;
+    }
+
+    setSelectedPcId(value);
+    if (location.pathname === '/orders' && queueMode) {
+      navigate('/orders');
+    }
+  };
+
+  const dismissPrinterAlertCard = (alertId: string) => {
+    sessionStorage.setItem(`printer-alert-dismissed:${alertId}`, 'true');
+    setPrinterAlertCards((previous) => previous.filter((alert) => alert.id !== alertId));
+  };
+  const activePrinterAlertCard = printerAlertCards[0] || null;
+
+  if (apmOnly && location.pathname === '/orders' && queueMode === 'counter') {
+    return <Navigate to="/orders?queue=apm" replace />;
+  }
+
+  if (
+    apmOnly &&
+    ['/pricing-config', '/shop-pricing', '/memberships'].includes(location.pathname)
+  ) {
+    return <Navigate to="/apm-services" replace />;
+  }
 
   return (
     <div className="flex min-h-screen w-full bg-background text-foreground">
@@ -190,15 +414,23 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
               {t('controlAccess')}
             </span>
             <span className="text-primary font-bold font-mono">
-              {selectedPc ? selectedPc.pc_code : 'ALL'}
+              {queueMode === 'apm'
+                ? 'APM'
+                : queueMode === 'counter'
+                  ? 'COUNTER'
+                  : selectedPc
+                    ? selectedPc.pc_code
+                    : 'ALL'}
             </span>
           </div>
           <select
-            value={selectedPcId}
-            onChange={(e) => setSelectedPcId(e.target.value)}
+            value={controlAccessValue}
+            onChange={(e) => handleControlAccessChange(e.target.value)}
             className="w-full bg-card border border-border text-xs px-2.5 py-1.5 font-sans text-foreground rounded-lg focus:outline-none focus:border-primary shadow-sm"
           >
             <option value="all">{t('allPcs')}</option>
+            {hasApmService && <option value="queue:apm">APM Service</option>}
+            {!apmOnly && <option value="queue:counter">Counter</option>}
             {pcs.map((pc) => (
               <option key={pc.id} value={pc.id}>
                 {pc.pc_name} ({pc.pc_code})
@@ -209,7 +441,7 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
 
         {/* Navigation links - Font size increased by 1px (text-[13px]) with rounded highlight */}
         <nav className="flex-1 px-2.5 py-3 space-y-1 overflow-y-auto">
-          {navItems.map((item) => {
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const isActive = location.pathname === item.to;
             return (
@@ -324,14 +556,13 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
                     {t('controlAccess')}
                   </p>
                   <select
-                    value={selectedPcId}
-                    onChange={(e) => {
-                      setSelectedPcId(e.target.value);
-                      setMobileOpen(false);
-                    }}
+                    value={controlAccessValue}
+                    onChange={(e) => handleControlAccessChange(e.target.value)}
                     className="w-full bg-card border border-border text-xs px-2 py-1.5 font-sans text-foreground rounded-lg"
                   >
                     <option value="all">{t('allPcs')}</option>
+                    {hasApmService && <option value="queue:apm">APM Service</option>}
+                    {!apmOnly && <option value="queue:counter">Counter</option>}
                     {pcs.map((pc) => (
                       <option key={pc.id} value={pc.id}>
                         {pc.pc_name}
@@ -341,7 +572,7 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
                 </div>
 
                 <nav className="flex-1 overflow-y-auto p-2.5 space-y-1">
-                  {navItems.map((item) => {
+                  {visibleNavItems.map((item) => {
                     const Icon = item.icon;
                     const isActive = location.pathname === item.to;
                     return (
@@ -540,7 +771,13 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
         </header>
 
         {/* Page Content Body */}
-        <main className="flex-1 p-4 md:p-6 min-w-0 max-w-7xl w-full mx-auto">{children}</main>
+        <main
+          className={`flex-1 min-w-0 w-full ${
+            location.pathname === '/apm-services' ? 'max-w-none p-0' : 'max-w-7xl p-4 md:p-6 mx-auto'
+          }`}
+        >
+          {children}
+        </main>
 
         {/* ---------------- PAGE / INK REMINDER GLOBAL POPUP (Requirement 2) ---------------- */}
         <Dialog open={isReminderModalOpen && !!activeReminderAlert} onOpenChange={setIsReminderModalOpen}>
@@ -615,6 +852,99 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
 
         {/* Real Hardware Go For Print Execution Modal (Global) */}
         <GoForPrintModal />
+
+        <Dialog
+          open={!!activePrinterAlertCard}
+          onOpenChange={(open) => {
+            if (!open && activePrinterAlertCard) {
+              dismissPrinterAlertCard(activePrinterAlertCard.id);
+            }
+          }}
+        >
+          <DialogContent className="max-w-[calc(100%-1rem)] gap-0 overflow-hidden rounded-lg border border-slate-400 bg-white p-0 font-sans text-slate-900 shadow-2xl sm:max-w-[38rem] [&>button:last-child]:right-2 [&>button:last-child]:top-2 [&>button:last-child]:rounded [&>button:last-child]:p-1 [&>button:last-child]:text-white [&>button:last-child]:opacity-100 [&>button:last-child]:hover:bg-white/20 [&>button:last-child]:hover:text-white [&>button:last-child]:focus:ring-white">
+            {activePrinterAlertCard && (
+              <>
+                <DialogHeader className="flex flex-row items-center gap-2 space-y-0 bg-red-700 px-4 py-3 pr-12 text-white sm:text-left">
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-white/15">
+                    <Printer className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <DialogTitle className="truncate text-sm font-medium leading-5 text-white">
+                      PrintOn24 Printer Status Monitor · {activePrinterAlertCard.printerName}
+                    </DialogTitle>
+                    <DialogDescription className="sr-only">
+                      Windows printer driver alert details.
+                    </DialogDescription>
+                  </div>
+                </DialogHeader>
+
+                <div className="space-y-4 p-4 sm:p-5">
+                  <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_9rem]">
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                        Printer alert
+                      </p>
+                      <h2 className="mt-1 text-lg font-semibold leading-snug text-slate-900">
+                        {activePrinterAlertCard.message}
+                      </h2>
+                      <p className="mt-2 text-sm text-slate-600">
+                        Check the printer and resolve this issue before continuing to print.
+                      </p>
+                    </div>
+                    <div className="flex min-h-28 flex-col items-center justify-center rounded border border-slate-300 bg-gradient-to-b from-rose-100 to-white p-3 text-slate-500">
+                      <Printer className="h-14 w-14" strokeWidth={1.5} />
+                      <span className="mt-2 max-w-full truncate text-center text-xs font-medium text-slate-700">
+                        {activePrinterAlertCard.printerName}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="overflow-hidden rounded border border-slate-300">
+                    <div className="border-b border-slate-300 bg-slate-100 px-3 py-2 text-xs font-semibold text-slate-700">
+                      Alert details
+                    </div>
+                    <div className="grid gap-3 p-3 sm:grid-cols-2">
+                      <div>
+                        <p className="text-xs text-slate-500">Alert code</p>
+                        <p className="mt-1 text-sm font-medium capitalize text-slate-800">
+                          {activePrinterAlertCard.code.replace(/_/g, ' ')}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-xs text-slate-500">Severity</p>
+                        <p className="mt-1 text-sm font-medium capitalize text-slate-800">
+                          {activePrinterAlertCard.severity}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    Detected {new Date(activePrinterAlertCard.detectedAt).toLocaleString()}
+                  </p>
+                </div>
+
+                <DialogFooter className="border-t border-slate-300 bg-slate-100 px-4 py-3 sm:flex-row">
+                  <Button
+                    variant="outline"
+                    className="border-slate-400 bg-white text-slate-800 hover:bg-slate-200"
+                    onClick={() => dismissPrinterAlertCard(activePrinterAlertCard.id)}
+                  >
+                    Close
+                  </Button>
+                  <Button
+                    className="bg-red-700 text-white hover:bg-red-800"
+                    onClick={() => {
+                      dismissPrinterAlertCard(activePrinterAlertCard.id);
+                      navigate('/printer-alerts');
+                    }}
+                  >
+                    View alert history
+                  </Button>
+                </DialogFooter>
+              </>
+            )}
+          </DialogContent>
+        </Dialog>
       </div>
     </div>
   );

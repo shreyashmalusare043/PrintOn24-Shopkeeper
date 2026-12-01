@@ -12,6 +12,7 @@ import DashboardPage from '@/pages/DashboardPage';
 import OrdersPage from '@/pages/OrdersPage';
 import QrPcManagementPage from '@/pages/QrPcManagementPage';
 import PrintersPage from '@/pages/PrintersPage';
+import PrinterAlertsPage from '@/pages/PrinterAlertsPage';
 import PricingPage from '@/pages/PricingPage';
 import MembershipsPage from '@/pages/MembershipsPage';
 import FeedbackPage from '@/pages/FeedbackPage';
@@ -26,6 +27,7 @@ import SettingsPage from '@/pages/SettingsPage';
 import GoForPrintPage from '@/pages/GoForPrintPage';
 import OrderPreviewPage from '@/pages/OrderPreviewPage';
 import QrShopRedirectPage from '@/pages/QrShopRedirectPage';
+import APMServicesPage from '@/pages/APMServicesPage';
 
 export interface RouteConfig {
   name: string;
@@ -153,6 +155,24 @@ export const routes: RouteConfig[] = [
     element: (
       <ShopkeeperLayout>
         <PrintersPage />
+      </ShopkeeperLayout>
+    ),
+  },
+  {
+    name: 'Printer Alerts',
+    path: '/printer-alerts',
+    element: (
+      <ShopkeeperLayout>
+        <PrinterAlertsPage />
+      </ShopkeeperLayout>
+    ),
+  },
+  {
+    name: 'APM Services',
+    path: '/apm-services',
+    element: (
+      <ShopkeeperLayout>
+        <APMServicesPage />
       </ShopkeeperLayout>
     ),
   },
