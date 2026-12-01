@@ -21,6 +21,7 @@ export interface AgentStatus {
 
 export interface PrintJobPayload {
   orderId?: string;
+  jobName?: string;
   shopId: string;
   pcId: string;
   printerId: string;
@@ -93,6 +94,7 @@ class QzPrintAdapter {
   }> {
     const qzPayload: QzPrintPayload = {
       orderId: payload.orderId,
+      jobName: payload.jobName,
       printerName: payload.printerName,
       fileName: payload.fileName,
       fileUrl: payload.fileUrl || '',

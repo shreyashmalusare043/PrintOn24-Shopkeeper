@@ -56,6 +56,13 @@ import {
   renderPdfPage,
 } from '@/services/pdfViewerService';
 import { isAllowedVirtualPrinter, isPhysicalPrinter } from '@/services/qzTrayService';
+import {
+  cancelQueuedPrintJobs,
+  createPrintOn24JobName,
+  fetchLocalPrinterAlertSnapshot,
+  findBlockingPrinterAlert,
+  type LocalPrinterAlertSnapshot,
+} from '@/services/localPrinterAlerts';
 import { shopkeeperApi } from '@/services/shopkeeperApi';
 import { supabase } from '@/services/supabase';
 import type { PrintedSegment, PrintOrder, ShopPrinter } from '@/types/shopkeeper';
@@ -1331,6 +1338,48 @@ export default function OrderPreviewPage() {
       await shopkeeperApi.updateOrderStatus(order.id, 'Printing');
 
       const newlyPrinted: PrintedSegment[] = [];
+      const dispatchedChunks = new Map<
+        string,
+        {
+          docId: string;
+          docName: string;
+          pageRange: string;
+          pageNumbers: number[];
+          printerName: string;
+        }
+      >();
+      const cancelDispatchedJobs = async (printerName: string) => {
+        const jobNames = [...dispatchedChunks.entries()]
+          .filter(([, chunk]) => chunk.printerName === printerName)
+          .map(([jobName]) => jobName);
+        if (jobNames.length === 0) return new Set<string>();
+
+        const cancellation = await cancelQueuedPrintJobs(printerName, order.id, jobNames);
+        const canceledJobNames = new Set<string>();
+        for (const canceledJob of cancellation.jobs) {
+          if (!canceledJob.removedFromQueue) continue;
+          const chunk = dispatchedChunks.get(canceledJob.jobName);
+          if (!chunk) continue;
+          canceledJobNames.add(canceledJob.jobName);
+          const canceledPages = new Set(chunk.pageNumbers.map(String));
+          for (let index = newlyPrinted.length - 1; index >= 0; index -= 1) {
+            const printedSegment = newlyPrinted[index];
+            if (
+              printedSegment.doc_id === chunk.docId &&
+              canceledPages.has(String(printedSegment.page_range))
+            ) {
+              newlyPrinted.splice(index, 1);
+            }
+          }
+          pendingSegments.push({
+            docName: chunk.docName,
+            pageRange: chunk.pageRange,
+            reason: 'Printer alert: queued Windows print job canceled by PrintOn24.',
+            pagesCount: chunk.pageNumbers.length,
+          });
+        }
+        return canceledJobNames;
+      };
       const plansWithCopies = jobPlans.map((plan) => ({
         ...plan,
         copies: plan.isCustomRange
@@ -1442,8 +1491,58 @@ export default function OrderPreviewPage() {
             pageNums[0],
             `Sending page ${pageNums[0]} to ${plan.matchedPrinter.name}...`
           );
+          let beforeDispatchSnapshot: LocalPrinterAlertSnapshot;
+          try {
+            beforeDispatchSnapshot = await fetchLocalPrinterAlertSnapshot();
+          } catch (error) {
+            pendingSegments.push({
+              docName: plan.docName,
+              pageRange: pageNums.join(','),
+              reason:
+                error instanceof Error
+                  ? `Could not verify ${plan.matchedPrinter.name} driver status before printing: ${error.message}`
+                  : `Could not verify ${plan.matchedPrinter.name} driver status before printing.`,
+              pagesCount: pageNums.length,
+            });
+            cancelled = true;
+            nextChunkIndex = chunkIndex + 1;
+            break;
+          }
+
+          const beforeDispatchAlert = findBlockingPrinterAlert(
+            beforeDispatchSnapshot,
+            plan.matchedPrinter.name
+          );
+          if (beforeDispatchAlert) {
+            try {
+              await cancelDispatchedJobs(plan.matchedPrinter.name);
+            } catch (error) {
+              pendingSegments.push({
+                docName: plan.docName,
+                pageRange: pageNums.join(','),
+                reason: `Printer alert: ${beforeDispatchAlert.message}. Could not cancel earlier Windows queue jobs: ${error instanceof Error ? error.message : 'unknown agent error'}. Verify output before retrying.`,
+                pagesCount: pageNums.length,
+              });
+              cancelled = true;
+              nextChunkIndex = chunkIndex + 1;
+              break;
+            }
+            pendingSegments.push({
+              docName: plan.docName,
+              pageRange: pageNums.join(','),
+              reason: `Printer alert: ${beforeDispatchAlert.message}`,
+              pagesCount: pageNums.length,
+            });
+            cancelled = true;
+            nextChunkIndex = chunkIndex + 1;
+            break;
+          }
+
+          const dispatchStartedAt = Date.now();
+          const printJobName = createPrintOn24JobName(order.id, `${plan.docId}-${pageNums.join(',')}`);
           const res = await localPrintAgent.dispatchPrintJob({
             orderId: order.id,
+            jobName: printJobName,
             shopId: order.shop_id,
             pcId: plan.matchedPrinter.pc_id || order.target_pc_id || 'pc_01',
             printerId: plan.matchedPrinter.id,
@@ -1488,6 +1587,70 @@ export default function OrderPreviewPage() {
               pagesCount: pageNums.length,
             });
           } else {
+            dispatchedChunks.set(printJobName, {
+              docId: plan.docId,
+              docName: plan.docName,
+              pageRange: pageNums.join(','),
+              pageNumbers: pageNums,
+              printerName: plan.matchedPrinter.name,
+            });
+            await new Promise((resolve) => window.setTimeout(resolve, 1500));
+            let afterDispatchSnapshot: LocalPrinterAlertSnapshot;
+            try {
+              afterDispatchSnapshot = await fetchLocalPrinterAlertSnapshot();
+            } catch (error) {
+              pendingSegments.push({
+                docName: plan.docName,
+                pageRange: pageNums.join(','),
+                reason:
+                  error instanceof Error
+                    ? `Print was sent, but ${plan.matchedPrinter.name} driver status could not be verified: ${error.message}`
+                    : `Print was sent, but ${plan.matchedPrinter.name} driver status could not be verified.`,
+                pagesCount: pageNums.length,
+              });
+              cancelled = true;
+              nextChunkIndex = chunkIndex + 1;
+              break;
+            }
+
+            const dispatchAlert = findBlockingPrinterAlert(
+              afterDispatchSnapshot,
+              plan.matchedPrinter.name,
+              dispatchStartedAt
+            );
+            if (dispatchAlert) {
+              let canceledJobNames = new Set<string>();
+              let cancellationReason = '';
+              try {
+                canceledJobNames = await cancelDispatchedJobs(plan.matchedPrinter.name);
+                cancellationReason = canceledJobNames.size > 0
+                  ? `${canceledJobNames.size} Windows spooler job(s) canceled.`
+                  : 'Windows could not confirm spooler cancellation; verify output before retrying.';
+              } catch (error) {
+                cancellationReason = `Windows spooler cancellation failed: ${error instanceof Error ? error.message : 'unknown agent error'}. Verify output before retrying.`;
+              }
+              if (!canceledJobNames.has(printJobName)) {
+                pendingSegments.push({
+                  docName: plan.docName,
+                  pageRange: pageNums.join(','),
+                  reason: `Printer alert during printing: ${dispatchAlert.message} ${cancellationReason}`,
+                  pagesCount: pageNums.length,
+                });
+              } else {
+                const currentPending = pendingSegments.find(
+                  (segment) =>
+                    segment.docName === plan.docName &&
+                    segment.pageRange === pageNums.join(',')
+                );
+                if (currentPending) {
+                  currentPending.reason = `Printer alert during printing: ${dispatchAlert.message} ${cancellationReason}`;
+                }
+              }
+              cancelled = true;
+              nextChunkIndex = chunkIndex + 1;
+              break;
+            }
+
             const printedAt = new Date().toISOString();
             pageNums.forEach((pageNum) => {
               newlyPrinted.push({

@@ -9,12 +9,18 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { PageLockOverlay } from '@/components/PageLockOverlay';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent } from '@/components/ui/card';
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from '@/components/ui/card';
 import {
   Dialog,
   DialogContent,
@@ -31,9 +37,27 @@ import { type DetectedPrinter, localPrintAgent } from '@/services/localPrintAgen
 import { isPhysicalPrinter, qzTrayService } from '@/services/qzTrayService';
 import { shopkeeperApi } from '@/services/shopkeeperApi';
 import type { ShopPrinter } from '@/types/shopkeeper';
+import {
+  getApmPrinterColorModes,
+  getApmPrinterSideModes,
+  isApmOnlyShop,
+  normalizeApmMachineTypes,
+  type APMPrinterColorMode,
+  type APMPrinterSideMode,
+} from '@/utils/apm';
 
 const PRINTER_PAPER_SIZES = ['A4', 'A3', 'Letter', 'Ledger', 'Legal'];
 const PRINTER_PAPER_TYPES = ['Standard 75 GSM', '70 GSM', 'Bond Paper', 'Glossy', 'Envelope', 'Executive'];
+const PRINTER_COLOR_MODE_OPTIONS: Array<{ value: APMPrinterColorMode; label: string }> = [
+  { value: 'both', label: 'Color & Black/White' },
+  { value: 'bw', label: 'Black & White Only' },
+  { value: 'color', label: 'Full Color Only' },
+];
+const PRINTER_SIDE_MODE_OPTIONS: Array<{ value: APMPrinterSideMode; label: string }> = [
+  { value: 'both', label: 'Single Side & Back-to-Back' },
+  { value: 'single', label: 'Single Side Only' },
+  { value: 'duplex', label: 'Back-to-Back Only' },
+];
 
 interface MultiOptionDropdownProps {
   label: string;
@@ -77,12 +101,29 @@ const MultiOptionDropdown: React.FC<MultiOptionDropdownProps> = ({
 );
 
 export const PrintersPage: React.FC = () => {
-  const { user, pcs, selectedPcId, setSelectedPcId, realPrinters, refreshPrinters } =
+  const { user, shop, pcs, selectedPcId, setSelectedPcId, realPrinters, refreshPrinters } =
     useShopkeeper();
+  const apmOnly = isApmOnlyShop(shop);
+  const apmMachineTypes = normalizeApmMachineTypes(shop?.apm_machine_type);
+  const permittedColorModes = apmOnly
+    ? getApmPrinterColorModes(apmMachineTypes)
+    : PRINTER_COLOR_MODE_OPTIONS.map(({ value }) => value);
+  const permittedSideModes = apmOnly
+    ? getApmPrinterSideModes(apmMachineTypes)
+    : PRINTER_SIDE_MODE_OPTIONS.map(({ value }) => value);
+  const colorModeOptions = PRINTER_COLOR_MODE_OPTIONS.filter(({ value }) =>
+    permittedColorModes.includes(value)
+  );
+  const sideModeOptions = PRINTER_SIDE_MODE_OPTIONS.filter(({ value }) =>
+    permittedSideModes.includes(value)
+  );
+  const apmPrinterLimitReached = apmOnly && realPrinters.length >= 1;
 
   const [scanning, setScanning] = useState(false);
   const [detectedPrinters, setDetectedPrinters] = useState<DetectedPrinter[]>([]);
+  const [printerPresenceChecked, setPrinterPresenceChecked] = useState(false);
   const [detectionMessage, setDetectionMessage] = useState('');
+  const printerScanInProgress = useRef(false);
 
   // ADD PRINTER MODAL
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -92,8 +133,8 @@ export const PrintersPage: React.FC = () => {
   const [formConnectionType, setFormConnectionType] = useState<
     'usb' | 'wifi' | 'lan' | 'network' | 'windows'
   >('usb');
-  const [formColorMode, setFormColorMode] = useState<'bw' | 'color' | 'both'>('both');
-  const [formSideMode, setFormSideMode] = useState<'both' | 'single' | 'duplex'>('both');
+  const [formColorMode, setFormColorMode] = useState<APMPrinterColorMode>('both');
+  const [formSideMode, setFormSideMode] = useState<APMPrinterSideMode>('both');
   const [formPaperSizes, setFormPaperSizes] = useState<string[]>(['A4']);
   const [formPaperTypes, setFormPaperTypes] = useState<string[]>([]);
   const [formAssignedPcId, setFormAssignedPcId] = useState<string>('');
@@ -114,8 +155,8 @@ export const PrintersPage: React.FC = () => {
   // EDIT PRINTER MODAL
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [editingPrinter, setEditingPrinter] = useState<ShopPrinter | null>(null);
-  const [editColorMode, setEditColorMode] = useState<'both' | 'color' | 'bw'>('both');
-  const [editSideMode, setEditSideMode] = useState<'both' | 'single' | 'duplex'>('both');
+  const [editColorMode, setEditColorMode] = useState<APMPrinterColorMode>('both');
+  const [editSideMode, setEditSideMode] = useState<APMPrinterSideMode>('both');
   const [editPaperSizes, setEditPaperSizes] = useState<string[]>(['A4']);
   const [editPaperTypes, setEditPaperTypes] = useState<string[]>([]);
 
@@ -139,50 +180,103 @@ export const PrintersPage: React.FC = () => {
     }
   }, [user?.shop_id]);
 
-  // Fetch installed OS printer drivers for the Add Printer selector.
-  const loadDetectedPrintersFromAgent = async () => {
+  // Use QZ Tray's Windows printer status to exclude disconnected printer drivers.
+  const loadDetectedPrintersFromAgent = useCallback(async (showToast = true) => {
+    if (printerScanInProgress.current) return [];
+    printerScanInProgress.current = true;
     setScanning(true);
     try {
-      const list = await localPrintAgent.getConnectedPrinters(true);
+      const detectedList = await localPrintAgent.getConnectedPrinters(true);
+      const list = qzTrayService.getStatus().connected ? detectedList : [];
       setDetectedPrinters(list);
-      if (
-        selectedDetectedPrinterHwId &&
-        !list.some((printer) => (printer.hardware_id || printer.id) === selectedDetectedPrinterHwId)
-      ) {
-        setSelectedDetectedPrinterHwId('');
-        setFormPrinterName('');
-        setFormModel('');
-      }
-      if (list.length > 0) {
+      setPrinterPresenceChecked(true);
+      const onlinePhysicalPrinters = list.filter(
+        (printer) => printer.is_online && isPhysicalPrinter(printer.name)
+      );
+      if (onlinePhysicalPrinters.length > 0) {
         setDetectionMessage('');
+      } else if (list.length > 0) {
+        const status = qzTrayService.getStatus();
+        setDetectionMessage(
+          status.error ||
+            'Printer drivers were found, but Windows did not confirm a connected physical printer. Check the printer connection and rescan.'
+        );
       } else {
         const status = qzTrayService.getStatus();
         const message = status.connected
           ? status.error || 'QZ Tray is connected, but no printer drivers were found in Windows.'
           : status.error || 'QZ Tray is not connected. Start QZ Tray on this computer and sign in again.';
         setDetectionMessage(message);
-        toast.warning(message);
+        if (showToast) toast.warning(message);
       }
       return list;
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Could not scan printers through QZ Tray.';
+      setDetectedPrinters([]);
+      setPrinterPresenceChecked(true);
       setDetectionMessage(message);
-      toast.error(message);
+      if (showToast) toast.error(message);
       return [];
     } finally {
+      printerScanInProgress.current = false;
       setScanning(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (user?.shop_id) {
+      void loadDetectedPrintersFromAgent(false);
+    }
+  }, [loadDetectedPrintersFromAgent, user?.shop_id]);
+
+  useEffect(() => {
+    if (!user?.shop_id) return;
+
+    const refreshVisiblePrinters = () => {
+      if (document.visibilityState === 'visible' && !printerScanInProgress.current) {
+        void loadDetectedPrintersFromAgent(false);
+      }
+    };
+    const refreshInterval = window.setInterval(refreshVisiblePrinters, 10000);
+    window.addEventListener('focus', refreshVisiblePrinters);
+    document.addEventListener('visibilitychange', refreshVisiblePrinters);
+
+    return () => {
+      window.clearInterval(refreshInterval);
+      window.removeEventListener('focus', refreshVisiblePrinters);
+      document.removeEventListener('visibilitychange', refreshVisiblePrinters);
+    };
+  }, [loadDetectedPrintersFromAgent, user?.shop_id]);
+
+  useEffect(() => {
+    if (!selectedDetectedPrinterHwId) return;
+    const selectedPrinterAvailable = detectedPrinters.some(
+      (printer) =>
+        printer.is_online &&
+        isPhysicalPrinter(printer.name) &&
+        (printer.hardware_id || printer.id) === selectedDetectedPrinterHwId
+    );
+    if (!selectedPrinterAvailable) {
+      setSelectedDetectedPrinterHwId('');
+      setFormPrinterName('');
+      setFormModel('');
+    }
+  }, [detectedPrinters, selectedDetectedPrinterHwId]);
 
   // Open + Add Printer Modal
   const handleOpenAddPrinterModal = async () => {
+    if (apmPrinterLimitReached) return;
+    if (apmOnly && (permittedColorModes.length === 0 || permittedSideModes.length === 0)) {
+      toast.error('Your Super Admin has not enabled any APM printer modes yet.');
+      return;
+    }
     setFormAssignedPcId(activePc?.id || pcs[0]?.id || 'pc_01');
     setSelectedDetectedPrinterHwId('');
     setFormPrinterName('');
     setFormModel('');
     setFormConnectionType('usb');
-    setFormColorMode('both');
-    setFormSideMode('both');
+    setFormColorMode(permittedColorModes[0] || 'both');
+    setFormSideMode(permittedSideModes[0] || 'both');
     setFormPaperSizes(['A4']);
     setFormPaperTypes([]);
     setAddModalOpen(true);
@@ -213,8 +307,14 @@ export const PrintersPage: React.FC = () => {
           ? 'windows'
           : 'network'
       );
-      setFormColorMode(found.is_color ? 'color' : 'bw');
-      setFormSideMode(found.is_duplex ? 'both' : 'single');
+      const detectedColorMode = found.is_color
+        ? permittedColorModes.find((mode) => mode === 'both' || mode === 'color')
+        : permittedColorModes.find((mode) => mode === 'bw');
+      setFormColorMode(detectedColorMode || permittedColorModes[0] || 'both');
+      const detectedSideMode = found.is_duplex
+        ? permittedSideModes.find((mode) => mode === 'both' || mode === 'duplex')
+        : permittedSideModes.find((mode) => mode === 'single');
+      setFormSideMode(detectedSideMode || permittedSideModes[0] || 'both');
       setFormPaperSizes(found.paper_sizes?.length ? found.paper_sizes : ['A4']);
       setFormPaperTypes([]);
     } else {
@@ -225,6 +325,10 @@ export const PrintersPage: React.FC = () => {
 
   // Save new printer to real database
   const handleSaveNewPrinter = async () => {
+    if (apmPrinterLimitReached) {
+      toast.error('APM-only shops can configure only one printer.');
+      return;
+    }
     if (!user?.shop_id) {
       toast.error('Shop session expired');
       return;
@@ -235,6 +339,13 @@ export const PrintersPage: React.FC = () => {
     }
     if (!formPrinterName.trim()) {
       toast.error('Please enter a Printer Name');
+      return;
+    }
+    if (
+      apmOnly &&
+      (!permittedColorModes.includes(formColorMode) || !permittedSideModes.includes(formSideMode))
+    ) {
+      toast.error('Selected printer modes are not enabled for this APM shop.');
       return;
     }
 
@@ -300,12 +411,16 @@ export const PrintersPage: React.FC = () => {
     const isColor = printer.is_color === true || printer.capabilities?.color === true;
     const isBw = printer.capabilities?.bw !== false && printer.usage_type !== 'Color Only';
     const colorMode = isColor && isBw ? 'both' : isColor ? 'color' : 'bw';
-    setEditColorMode(colorMode);
+    setEditColorMode(
+      permittedColorModes.includes(colorMode) ? colorMode : permittedColorModes[0] || 'both'
+    );
 
     const isDuplex = printer.is_duplex === true || printer.capabilities?.double_side === true;
     const isSingle = printer.capabilities?.single_side !== false;
     const sideMode = isDuplex && isSingle ? 'both' : isDuplex ? 'duplex' : 'single';
-    setEditSideMode(sideMode);
+    setEditSideMode(
+      permittedSideModes.includes(sideMode) ? sideMode : permittedSideModes[0] || 'both'
+    );
 
     setEditPaperSizes(
       printer.paper_sizes && printer.paper_sizes.length > 0 ? [...printer.paper_sizes] : ['A4']
@@ -321,6 +436,13 @@ export const PrintersPage: React.FC = () => {
   // Save changes to printer in database
   const handleSaveEditPrinter = async () => {
     if (!editingPrinter) return;
+    if (
+      apmOnly &&
+      (!permittedColorModes.includes(editColorMode) || !permittedSideModes.includes(editSideMode))
+    ) {
+      toast.error('Selected printer modes are not enabled for this APM shop.');
+      return;
+    }
     try {
       const isColor = editColorMode === 'color' || editColorMode === 'both';
       const isBw = editColorMode === 'bw' || editColorMode === 'both';
@@ -433,14 +555,39 @@ export const PrintersPage: React.FC = () => {
 
   // Show only configured printers assigned to the selected counter PC.
   const displayedPrinters = useMemo(() => {
-    if (!selectedPcId || selectedPcId === 'all') return realPrinters;
-    return realPrinters.filter((p) => !p.pc_id || p.pc_id === selectedPcId);
-  }, [realPrinters, selectedPcId]);
+    const currentPcId = pcs.find((pc) => pc.is_current_pc)?.id || pcs[0]?.id;
+    const printers =
+      !selectedPcId || selectedPcId === 'all'
+        ? realPrinters
+        : realPrinters.filter((printer) => !printer.pc_id || printer.pc_id === selectedPcId);
+
+    return printers.map((printer) => {
+      const checkLocalHardware =
+        isPhysicalPrinter(printer.name) && (!printer.pc_id || printer.pc_id === currentPcId);
+      if (!checkLocalHardware) {
+        return { ...printer, hardwareConnected: true, hardwareStatusChecked: true };
+      }
+
+      const detected = detectedPrinters.find(
+        (candidate) =>
+          (printer.hardware_id && candidate.hardware_id === printer.hardware_id) ||
+          candidate.name.trim().toLowerCase() === printer.name.trim().toLowerCase()
+      );
+
+      return {
+        ...printer,
+        hardwareConnected: printerPresenceChecked && detected?.is_online === true,
+        hardwareStatusChecked: printerPresenceChecked,
+      };
+    });
+  }, [detectedPrinters, pcs, printerPresenceChecked, realPrinters, selectedPcId]);
 
   const availableDetectedPrinters = useMemo(
     () =>
       detectedPrinters.filter(
         (detected) =>
+          detected.is_online &&
+          isPhysicalPrinter(detected.name) &&
           !realPrinters.some(
             (configured) =>
               (detected.hardware_id && configured.hardware_id === detected.hardware_id) ||
@@ -452,6 +599,10 @@ export const PrintersPage: React.FC = () => {
 
   // Manually Add Virtual Printer (Microsoft Print to PDF or Normal PDF Printer)
   const handleAddVirtualPrinter = async () => {
+    if (apmPrinterLimitReached) {
+      toast.error('APM-only shops can configure only one printer.');
+      return;
+    }
     if (!user?.shop_id) {
       toast.error('Shop identifier missing');
       return;
@@ -561,21 +712,25 @@ export const PrintersPage: React.FC = () => {
           {/* PRIMARY + ADD PRINTER ACTION */}
           <Button
             onClick={handleOpenAddPrinterModal}
+            disabled={apmPrinterLimitReached}
+            title={apmPrinterLimitReached ? 'APM-only shops can configure one printer.' : undefined}
             className="bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-heading font-bold rounded-lg h-9 px-4 gap-1.5 shadow-sm"
           >
             <Plus className="w-4 h-4" />
-            <span>{"Add Printer"}</span>
+            <span>{apmPrinterLimitReached ? 'Printer Limit Reached' : 'Add Printer'}</span>
           </Button>
 
           {/* ADD VIRTUAL PRINTER ACTION */}
-          <Button
-            variant="outline"
-            onClick={() => setAddVirtualModalOpen(true)}
-            className="h-9 text-xs font-heading font-bold rounded-lg border-dashed border-primary/40 hover:border-primary gap-1.5"
-          >
-            <Plus className="w-4 h-4 text-primary" />
-            <span>{"Add Virtual Printer"}</span>
-          </Button>
+          {!apmOnly && (
+            <Button
+              variant="outline"
+              onClick={() => setAddVirtualModalOpen(true)}
+              className="h-9 text-xs font-heading font-bold rounded-lg border-dashed border-primary/40 hover:border-primary gap-1.5"
+            >
+              <Plus className="w-4 h-4 text-primary" />
+              <span>{"Add Virtual Printer"}</span>
+            </Button>
+          )}
         </div>
       </div>
       {/* PRINTERS LIST */}
@@ -590,16 +745,25 @@ export const PrintersPage: React.FC = () => {
           </p>
           <Button
             onClick={handleOpenAddPrinterModal}
+            disabled={apmPrinterLimitReached}
             className="bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-bold rounded-lg h-9 px-5 gap-1.5 shadow-sm"
           >
             <Plus className="w-4 h-4" />
-            <span>{"Add Printer Now"}</span>
+            <span>{apmPrinterLimitReached ? 'Printer Limit Reached' : 'Add Printer Now'}</span>
           </Button>
         </Card>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {displayedPrinters.map((printer) => {
-            const isOnline = printer.status === 'online';
+            const isEnabled = printer.status === 'online';
+            const isOnline = isEnabled && printer.hardwareConnected;
+            const statusLabel = !isEnabled
+              ? 'OFFLINE'
+              : printer.hardwareStatusChecked
+                ? isOnline
+                  ? 'ONLINE'
+                  : 'OFFLINE'
+                : 'CHECKING';
 
             return (
               <Card
@@ -645,7 +809,7 @@ export const PrintersPage: React.FC = () => {
                           isOnline ? 'bg-emerald-500' : 'bg-muted-foreground'
                         }`}
                       />
-                      {isOnline ? 'ONLINE' : 'OFFLINE'}
+                      {statusLabel}
                     </Badge>
                   </div>
 
@@ -732,8 +896,9 @@ export const PrintersPage: React.FC = () => {
                       variant="outline"
                       size="sm"
                       onClick={() => handleTestPrint(printer)}
+                      disabled={!isOnline}
                       className="h-8 text-xs font-semibold rounded-lg px-2.5 gap-1"
-                      title="Send physical test page"
+                      title={isOnline ? 'Send physical test page' : 'Printer is offline or disabled'}
                     >
                       <Zap className="w-3.5 h-3.5 text-primary" />
                       <span>Test Print</span>
@@ -758,8 +923,8 @@ export const PrintersPage: React.FC = () => {
                       variant="ghost"
                       size="icon"
                       onClick={() => handleToggleStatus(printer)}
-                      className={`h-8 w-8 rounded-lg ${isOnline ? 'text-emerald-500' : 'text-muted-foreground'}`}
-                      title={isOnline ? 'Disable Printer' : 'Enable Printer'}
+                      className={`h-8 w-8 rounded-lg ${isEnabled ? 'text-emerald-500' : 'text-muted-foreground'}`}
+                      title={isEnabled ? 'Disable Printer' : 'Enable Printer'}
                     >
                       <Power className="w-3.5 h-3.5" />
                     </Button>
@@ -790,12 +955,12 @@ export const PrintersPage: React.FC = () => {
               <span>Add Installed Printer</span>
             </DialogTitle>
             <DialogDescription className="text-xs text-muted-foreground">
-              Select a printer driver installed on this workstation. It will be added to your configuration after saving.
+              Select a connected physical printer. Disconnected printer drivers are excluded from this list.
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4 py-2 text-xs">
-            {/* Installed printer drivers dropdown */}
+            {/* Connected physical printer dropdown */}
             <div className="space-y-1.5 p-3 rounded-lg bg-muted/40 border border-border">
               <div className="flex items-center justify-between">
                 <Label className="text-xs font-semibold text-foreground">
@@ -805,7 +970,7 @@ export const PrintersPage: React.FC = () => {
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={loadDetectedPrintersFromAgent}
+                  onClick={() => void loadDetectedPrintersFromAgent()}
                   disabled={scanning}
                   className="h-6 text-[11px] gap-1 px-1.5"
                 >
@@ -820,7 +985,7 @@ export const PrintersPage: React.FC = () => {
                   onChange={(e) => handleSelectDetectedPrinter(e.target.value)}
                   className="w-full h-9 px-3 rounded-lg border border-border bg-background text-foreground font-mono text-xs focus:ring-1 focus:ring-primary"
                 >
-                  <option value="">Select a printer driver</option>
+                  <option value="">Select a connected printer</option>
                   {availableDetectedPrinters.map((p) => (
                     <option key={p.hardware_id || p.id} value={p.hardware_id || p.id}>
                       {p.name} [{p.connection_type}] {p.is_color ? '(Color)' : '(B&W)'}
@@ -905,12 +1070,12 @@ export const PrintersPage: React.FC = () => {
                 <Label className="text-xs font-semibold text-foreground">Color Capability</Label>
                 <select
                   value={formColorMode}
-                  onChange={(e: any) => setFormColorMode(e.target.value)}
+                  onChange={(e) => setFormColorMode(e.target.value as APMPrinterColorMode)}
                   className="w-full h-9 px-3 rounded-lg border border-border bg-background text-foreground text-xs"
                 >
-                  <option value="both">Color &amp; Black/White</option>
-                  <option value="bw">Black &amp; White Only</option>
-                  <option value="color">Full Color Only</option>
+                  {colorModeOptions.map(({ value, label }) => (
+                    <option key={value} value={value}>{label}</option>
+                  ))}
                 </select>
               </div>
 
@@ -918,12 +1083,12 @@ export const PrintersPage: React.FC = () => {
                 <Label className="text-xs font-semibold text-foreground">Side Printing Support</Label>
                 <select
                   value={formSideMode}
-                  onChange={(e) => setFormSideMode(e.target.value as 'both' | 'single' | 'duplex')}
+                  onChange={(e) => setFormSideMode(e.target.value as APMPrinterSideMode)}
                   className="w-full h-9 px-3 rounded-lg border border-border bg-background text-foreground text-xs"
                 >
-                  <option value="both">Single Side &amp; Back-to-Back</option>
-                  <option value="single">Single Side Only</option>
-                  <option value="duplex">Back-to-Back Only</option>
+                  {sideModeOptions.map(({ value, label }) => (
+                    <option key={value} value={value}>{label}</option>
+                  ))}
                 </select>
               </div>
             </div>
@@ -1033,12 +1198,14 @@ export const PrintersPage: React.FC = () => {
                 <Label className="text-xs font-semibold">Color Support Condition</Label>
                 <select
                   value={editColorMode}
-                  onChange={(e: any) => setEditColorMode(e.target.value)}
+                  onChange={(e) => setEditColorMode(e.target.value as APMPrinterColorMode)}
                   className="w-full h-9 px-3 rounded-lg border border-border bg-background text-foreground text-xs"
                 >
-                  <option value="both">Both (Color &amp; Black/White)</option>
-                  <option value="bw">Black &amp; White Only</option>
-                  <option value="color">Full Color Only</option>
+                  {colorModeOptions.map(({ value, label }) => (
+                    <option key={value} value={value}>
+                      {value === 'both' ? 'Both (Color & Black/White)' : label}
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -1047,12 +1214,14 @@ export const PrintersPage: React.FC = () => {
                 <Label className="text-xs font-semibold">Side Printing Support Condition</Label>
                 <select
                   value={editSideMode}
-                  onChange={(e: any) => setEditSideMode(e.target.value)}
+                  onChange={(e) => setEditSideMode(e.target.value as APMPrinterSideMode)}
                   className="w-full h-9 px-3 rounded-lg border border-border bg-background text-foreground text-xs"
                 >
-                  <option value="both">Both (Single Side &amp; Back-to-Back)</option>
-                  <option value="single">Single Side Only</option>
-                  <option value="duplex">Back-to-Back (Duplex) Only</option>
+                  {sideModeOptions.map(({ value, label }) => (
+                    <option key={value} value={value}>
+                      {value === 'both' ? 'Both (Single Side & Back-to-Back)' : label}
+                    </option>
+                  ))}
                 </select>
               </div>
 

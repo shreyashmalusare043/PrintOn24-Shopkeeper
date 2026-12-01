@@ -11,6 +11,7 @@ import type {
   PrinterReminder,
   PrintJob,
   PrintOrder,
+  PrintOrderSource,
   PrintReport,
   ReportFilterType,
   ShopFeedback,
@@ -25,6 +26,16 @@ import type {
   SupportTicket,
   UserMembership,
 } from '@/types/shopkeeper';
+import {
+  APM_MACHINE_TYPES,
+  type APMMachineType,
+  type APMPagePriceType,
+  getApmPagePriceTypes,
+  isApmMachineType,
+  isApmOnlyShop as isApmOnlyShopProfile,
+  matchesApmOrderIdentifier,
+  normalizeApmMachineTypes,
+} from '@/utils/apm';
 import {
   getBillablePrintUnits,
   getBillablePrintUnitsForDocuments,
@@ -700,6 +711,177 @@ export const shopkeeperApi = {
     }
   },
 
+  async isApmOnlyShop(shopId: string): Promise<boolean> {
+    const { data, error } = await supabase
+      .from('print_shops')
+      .select(
+        'apm_enabled, software_service_enabled, payment_method_config, pc_limit, membership_enabled, services'
+      )
+      .eq('id', shopId)
+      .maybeSingle();
+
+    if (error) throw new Error(`Failed to verify shop service access: ${error.message}`);
+    return isApmOnlyShopProfile(data);
+  },
+
+  async getApmServices(shopId: string): Promise<{
+    enabled: boolean;
+    machineTypes: APMMachineType[];
+    printerConfigs: Partial<Record<APMMachineType, string>>;
+    pagePrices: Partial<Record<APMPagePriceType, number>>;
+  }> {
+    const { data, error } = await supabase
+      .from('print_shops')
+      .select('apm_enabled, apm_machine_type, apm_printer_configs, apm_page_prices')
+      .eq('id', shopId)
+      .maybeSingle();
+
+    if (error) throw new Error(`Failed to load APM services: ${error.message}`);
+    if (!data) throw new Error('Shop not found while loading APM services.');
+
+    const storedConfigs =
+      data.apm_printer_configs && typeof data.apm_printer_configs === 'object'
+        ? (data.apm_printer_configs as Record<string, unknown>)
+        : {};
+    const printerConfigs: Partial<Record<APMMachineType, string>> = {};
+    for (const [type, printerId] of Object.entries(storedConfigs)) {
+      if (isApmMachineType(type) && typeof printerId === 'string') {
+        printerConfigs[type] = printerId;
+      }
+    }
+    const storedPrices =
+      data.apm_page_prices && typeof data.apm_page_prices === 'object'
+        ? (data.apm_page_prices as Record<string, unknown>)
+        : {};
+    const pagePrices: Partial<Record<APMPagePriceType, number>> = {};
+    for (const [type, price] of Object.entries(storedPrices)) {
+      if (typeof price !== 'number' || !Number.isFinite(price) || price < 0) continue;
+      if (
+        type === 'bw_single_side' ||
+        type === 'bw_duplex' ||
+        type === 'color_single_side' ||
+        type === 'color_duplex'
+      ) {
+        pagePrices[type] = price;
+      }
+    }
+    if (
+      pagePrices.bw_single_side === undefined &&
+      typeof storedPrices.bw_color_single_side === 'number' &&
+      Number.isFinite(storedPrices.bw_color_single_side) &&
+      storedPrices.bw_color_single_side >= 0
+    ) {
+      pagePrices.bw_single_side = storedPrices.bw_color_single_side;
+    }
+    if (
+      pagePrices.bw_duplex === undefined &&
+      typeof storedPrices.bw_color_duplex === 'number' &&
+      Number.isFinite(storedPrices.bw_color_duplex) &&
+      storedPrices.bw_color_duplex >= 0
+    ) {
+      pagePrices.bw_duplex = storedPrices.bw_color_duplex;
+    }
+
+    return {
+      enabled: data.apm_enabled === true,
+      machineTypes: normalizeApmMachineTypes(data.apm_machine_type),
+      printerConfigs,
+      pagePrices,
+    };
+  },
+
+  async getApmPrinters(shopId: string): Promise<ShopPrinter[]> {
+    const { data, error } = await supabase
+      .from('shop_printers')
+      .select('*')
+      .eq('shop_id', shopId);
+    if (error) throw new Error(`Failed to load configured printers for APM: ${error.message}`);
+    return (data || []) as ShopPrinter[];
+  },
+
+  async saveApmPagePrice(
+    shopId: string,
+    priceType: APMPagePriceType,
+    price: number
+  ): Promise<number> {
+    if (!getApmPagePriceTypes(APM_MACHINE_TYPES).includes(priceType)) {
+      throw new Error('Invalid APM page price type.');
+    }
+    if (!Number.isFinite(price) || price < 0) {
+      throw new Error('Page price must be a non-negative amount.');
+    }
+
+    const services = await this.getApmServices(shopId);
+    const allowedForMachine = getApmPagePriceTypes(services.machineTypes).includes(priceType);
+    if (!services.enabled || !allowedForMachine) {
+      throw new Error('This APM service has not been enabled for your shop.');
+    }
+
+    const pagePrices = { ...services.pagePrices, [priceType]: price };
+    const { data, error } = await supabase
+      .from('print_shops')
+      .update({ apm_page_prices: pagePrices })
+      .eq('id', shopId)
+      .select('apm_page_prices')
+      .maybeSingle();
+    if (error) throw new Error(`Failed to save APM page price: ${error.message}`);
+    if (!data) throw new Error('Shop not found or APM page price could not be saved.');
+    const savedPrices =
+      data.apm_page_prices && typeof data.apm_page_prices === 'object'
+        ? (data.apm_page_prices as Record<string, unknown>)
+        : {};
+    if (savedPrices[priceType] !== price) {
+      throw new Error('The database did not confirm the saved APM page price. Please reload and try again.');
+    }
+
+    return price;
+  },
+
+  async saveApmPrinterSelection(
+    shopId: string,
+    machineType: APMMachineType,
+    printerId: string | null
+  ): Promise<void> {
+    if (!APM_MACHINE_TYPES.includes(machineType)) {
+      throw new Error('Invalid APM machine type.');
+    }
+
+    const services = await this.getApmServices(shopId);
+    if (!services.enabled || !services.machineTypes.includes(machineType)) {
+      throw new Error('This APM service has not been enabled for your shop.');
+    }
+
+    if (printerId) {
+      const { data: printer, error: printerError } = await supabase
+        .from('shop_printers')
+        .select('id, status, is_online')
+        .eq('shop_id', shopId)
+        .eq('id', printerId)
+        .maybeSingle();
+      if (printerError) throw new Error(`Failed to verify selected printer: ${printerError.message}`);
+      if (!printer) throw new Error('Selected printer does not belong to this shop.');
+      if (printer.status !== 'online' || printer.is_online === false) {
+        throw new Error('Only online printers can be selected for APM Self Service.');
+      }
+    }
+
+    const printerConfigs = { ...services.printerConfigs };
+    if (printerId) {
+      printerConfigs[machineType] = printerId;
+    } else {
+      delete printerConfigs[machineType];
+    }
+
+    const { data, error } = await supabase
+      .from('print_shops')
+      .update({ apm_printer_configs: printerConfigs })
+      .eq('id', shopId)
+      .select('id')
+      .maybeSingle();
+    if (error) throw new Error(`Failed to save APM printer setup: ${error.message}`);
+    if (!data) throw new Error('Shop not found or APM printer setup could not be saved.');
+  },
+
   async setShopOnlineStatus(shopId: string, isOnline: boolean): Promise<void> {
     const { data, error } = await supabase
       .from('print_shops')
@@ -871,6 +1053,9 @@ export const shopkeeperApi = {
 
   async addShopPC(shopId: string, pcName: string, ipAddress: string): Promise<ShopPC> {
     try {
+      if (await this.isApmOnlyShop(shopId)) {
+        throw new Error('APM-only shops use the single Super Admin-assigned PC and cannot add terminals.');
+      }
       const newPcCode = `PC-${Math.floor(10 + Math.random() * 90)}`;
       const newPc: ShopPC = {
         id: `pc_${Date.now()}`,
@@ -1018,6 +1203,20 @@ export const shopkeeperApi = {
   },
 
   async addPrinter(printer: Partial<ShopPrinter>): Promise<ShopPrinter | null> {
+    if (printer.shop_id && (await this.isApmOnlyShop(printer.shop_id))) {
+      const { count, error: countError } = await supabase
+        .from('shop_printers')
+        .select('id', { count: 'exact', head: true })
+        .eq('shop_id', printer.shop_id);
+
+      if (countError) {
+        throw new Error(`Failed to verify APM printer limit: ${countError.message}`);
+      }
+      if ((count ?? 0) >= 1) {
+        throw new Error('APM-only shops can configure only one printer.');
+      }
+    }
+
     const printerId = printer.id || `prn_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const nowIso = new Date().toISOString();
 
@@ -1410,6 +1609,10 @@ export const shopkeeperApi = {
     shopCode: string;
     targetUrl: string;
   }): Promise<ShopQR> {
+    if (await this.isApmOnlyShop(qr.shopId)) {
+      throw new Error('APM-only shops use the system-generated QR and cannot generate additional QR codes.');
+    }
+
     const newQR: ShopQR = {
       id: `qr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       shop_id: qr.shopId,
@@ -1449,6 +1652,15 @@ export const shopkeeperApi = {
   },
 
   async deleteShopQR(qrId: string): Promise<boolean> {
+    const { data: qr, error: qrError } = await supabase
+      .from('shop_qrs')
+      .select('shop_id')
+      .eq('id', qrId)
+      .maybeSingle();
+    if (qrError) throw new Error(`Failed to verify QR access: ${qrError.message}`);
+    if (qr?.shop_id && (await this.isApmOnlyShop(qr.shop_id))) {
+      throw new Error('The system-generated QR cannot be deleted for an APM-only shop.');
+    }
     try {
       await supabase.from('shop_qrs').delete().eq('id', qrId);
       return true;
@@ -1578,6 +1790,10 @@ export const shopkeeperApi = {
     discount?: number;
     grandTotal: number;
   }): Promise<PrintOrder> {
+    if (await this.isApmOnlyShop(orderPayload.shopId)) {
+      throw new Error('APM-only shops accept online customer orders; counter-cash orders are disabled.');
+    }
+
     const orderId = `ord_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
     const tokenNumber = `T-${Math.floor(100 + Math.random() * 900)}`;
     const orderNumber = `CG-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -1632,6 +1848,7 @@ export const shopkeeperApi = {
       platform_fee: 1.0,
       grand_total: validatedGrandTotal,
       payment_method: 'Counter Cash',
+      order_source: 'counter',
       payment_status: 'Pending',
       order_status: 'In Queue',
       notes: orderPayload.notes,
@@ -1640,18 +1857,15 @@ export const shopkeeperApi = {
       created_at: new Date().toISOString(),
     };
 
-    try {
-      const { data, error } = await supabase
-        .from('print_orders')
-        .insert(newOrder)
-        .select()
-        .single();
+    const { data, error } = await supabase
+      .from('print_orders')
+      .insert(newOrder)
+      .select()
+      .single();
 
-      if (error || !data) throw error;
-      return data;
-    } catch {
-      return newOrder;
-    }
+    if (error) throw new Error(`Failed to save Counter order: ${error.message}`);
+    if (!data) throw new Error('Counter order was not saved to the database.');
+    return data;
   },
 
   // ---------------- ONE-CLICK DIRECT PHYSICAL PRINT EXECUTION ----------------
@@ -1660,6 +1874,10 @@ export const shopkeeperApi = {
     order: PrintOrder;
     matchedPrinter: ShopPrinter;
     pcId: string;
+    jobName?: string;
+    pageRange?: string;
+    printPageCount?: number;
+    deferOrderCompletion?: boolean;
     specificDoc?: {
       id?: string;
       file_name: string;
@@ -1667,8 +1885,23 @@ export const shopkeeperApi = {
       print_config?: any;
       total_pages?: number;
     };
-  }): Promise<{ success: boolean; message: string; jobId?: string; statusPersisted?: boolean }> {
-    const { order, matchedPrinter, pcId, specificDoc } = params;
+  }): Promise<{
+    success: boolean;
+    message: string;
+    jobId?: string;
+    statusPersisted?: boolean;
+    orderReturnedToQueue?: boolean;
+  }> {
+    const {
+      order,
+      matchedPrinter,
+      pcId,
+      jobName,
+      specificDoc,
+      pageRange,
+      printPageCount,
+      deferOrderCompletion,
+    } = params;
     const jobId = `job_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
 
     // Resolve exact source document from specificDoc or Upload_Document if needed
@@ -1720,14 +1953,14 @@ export const shopkeeperApi = {
       shop_id: order.shop_id,
       pc_id: pcId,
       printer_id: matchedPrinter.id,
-      file_name: docFileName,
+      file_name: pageRange ? `${docFileName} (Page ${pageRange})` : docFileName,
       file_url: resolvedFileUrl,
       copies: docCopies,
       color_mode: docColorMode,
       duplex: docDuplex,
       paper_size: docPaperSize,
       paper_type: docPaperType,
-      page_count: docPageCount,
+      page_count: printPageCount || (pageRange ? 1 : docPageCount),
       total_price: order.grand_total || 0,
       status: 'Printing',
       created_at: new Date().toISOString(),
@@ -1745,6 +1978,7 @@ export const shopkeeperApi = {
       // 3. Dispatch payload directly to local PC print agent
       const agentResult = await localPrintAgent.sendPrintJob({
         orderId: order.id,
+        jobName,
         shopId: order.shop_id,
         pcId: pcId || order.target_pc_id || 'pc_01',
         printerId: matchedPrinter.id,
@@ -1760,7 +1994,8 @@ export const shopkeeperApi = {
           : String(docPaperType).includes('Bond')
           ? 'Bond Paper'
           : 'Standard 75 GSM') as any,
-        pageCount: docPageCount,
+        pageCount: printPageCount || docPageCount,
+        pageRange,
         totalPrice: order.grand_total || 0,
       });
 
@@ -1776,6 +2011,15 @@ export const shopkeeperApi = {
           completed_at: new Date().toISOString(),
         })
         .eq('id', jobId);
+
+      if (deferOrderCompletion) {
+        return {
+          success: true,
+          jobId,
+          statusPersisted: true,
+          message: agentResult.message || `Page ${pageRange} dispatched to ${matchedPrinter.name}.`,
+        };
+      }
 
       let statusPersisted = true;
       let statusWarning = '';
@@ -1809,18 +2053,28 @@ export const shopkeeperApi = {
           : `Printed successfully, but the order status could not be saved: ${statusWarning}`,
       };
     } catch (err: any) {
+      const errorMessage = err instanceof Error ? err.message : String(err || 'Print dispatch failed');
       await supabase
         .from('print_jobs')
         .update({
           status: 'Failed',
-          error_message: err?.message || 'Print dispatch failed',
+          error_message: errorMessage,
         })
         .eq('id', jobId);
+
+      const { error: queueError } = await supabase
+        .from('print_orders')
+        .update({ order_status: 'In Queue' })
+        .eq('id', order.id)
+        .eq('shop_id', order.shop_id);
 
       return {
         success: false,
         jobId,
-        message: err?.message || 'Hardware dispatch failed. Check PC Print Agent.',
+        orderReturnedToQueue: !queueError,
+        message: queueError
+          ? `Print failed: ${errorMessage}. The order could not be returned to the queue: ${queueError.message}`
+          : `Print failed: ${errorMessage}. Order ${order.token_number || order.id} was returned to the queue.`,
       };
     }
   },
@@ -1831,7 +2085,9 @@ export const shopkeeperApi = {
       // 1. Fetch real-time membership configuration from print_shops
       const { data: shopData } = await supabase
         .from('print_shops')
-        .select('membership_enabled, membership_price, membership_discount_percent')
+        .select(
+          'membership_enabled, membership_price, membership_discount_percent, apm_enabled, software_service_enabled, payment_method_config, pc_limit, services'
+        )
         .eq('id', shopId)
         .maybeSingle();
 
@@ -1841,7 +2097,10 @@ export const shopkeeperApi = {
         .eq('shop_id', shopId)
         .maybeSingle();
 
-      const memberEnabled = shopData?.membership_enabled ?? data?.membership_enabled ?? true;
+      const apmOnly = isApmOnlyShopProfile(shopData);
+      const memberEnabled = apmOnly
+        ? false
+        : shopData?.membership_enabled ?? data?.membership_enabled ?? true;
       const memberFee = shopData?.membership_price != null ? Number(shopData.membership_price) : (data?.membership_monthly_fee ?? 99);
       const memberDiscount = shopData?.membership_discount_percent ?? data?.membership_discount_percent ?? 15;
 
@@ -1949,6 +2208,12 @@ export const shopkeeperApi = {
 
   async updatePricing(pricing: ShopPricing): Promise<boolean> {
     try {
+      if (
+        pricing.membership_enabled &&
+        (await this.isApmOnlyShop(pricing.shop_id))
+      ) {
+        throw new Error('Memberships are not available for APM-only shops.');
+      }
       // 1. Immediately update print_shops (source of truth for User Panel customer apps)
       await supabase
         .from('print_shops')
@@ -2150,7 +2415,11 @@ export const shopkeeperApi = {
     return this.getLiveOrders(shopId, 'all');
   },
 
-  async getLiveOrders(shopId: string, pcId?: string): Promise<PrintOrder[]> {
+  async getLiveOrders(
+    shopId: string,
+    pcId?: string,
+    orderSource?: PrintOrderSource
+  ): Promise<PrintOrder[]> {
     try {
       let query = supabase
         .from('print_orders')
@@ -2162,9 +2431,16 @@ export const shopkeeperApi = {
       if (pcId && pcId !== 'all') {
         query = query.eq('target_pc_id', pcId);
       }
+      if (orderSource) {
+        query = query.eq('order_source', orderSource);
+      }
 
       const { data, error } = await query;
-      if (error || !data) return [];
+      if (error) {
+        if (orderSource) throw new Error(`Failed to load ${orderSource} orders: ${error.message}`);
+        return [];
+      }
+      if (!data) return [];
 
       // Collect user_ids and order_ids to enrich with real Customer Names and authentic Preview URLs
       const userIds = Array.from(new Set(data.map((o: any) => o.user_id).filter(Boolean)));
@@ -2222,21 +2498,68 @@ export const shopkeeperApi = {
           file_url: docUrl,
         };
       });
-    } catch {
+    } catch (error) {
+      if (orderSource) throw error;
       return [];
     }
   },
 
-  async getRecentHistoryOrders(shopId: string): Promise<PrintOrder[]> {
+  async findApmOrdersByBarcode(shopId: string, barcode: string): Promise<PrintOrder[]> {
+    const value = barcode.trim().replace(/^#/, '');
+    if (!value) return [];
+
+    const identifiers = new Set([value, value.toUpperCase(), value.toLowerCase()]);
+    const tokenDigits = value.match(/^(?:tk|t)?[-\s]*(\d{3})$/i)?.[1];
+    if (tokenDigits) {
+      for (const token of [tokenDigits, `TK-${tokenDigits}`, `T-${tokenDigits}`]) {
+        identifiers.add(token);
+        identifiers.add(token.toUpperCase());
+        identifiers.add(token.toLowerCase());
+      }
+    }
+
+    const identifierValues = [...identifiers];
+    const lookups = await Promise.all(
+      (['id', 'order_number', 'token_number'] as const).map(async (field) => {
+        const { data, error } = await supabase
+          .from('print_orders')
+          .select('*')
+          .eq('shop_id', shopId)
+          .eq('order_source', 'self_service')
+          .in(field, identifierValues)
+          .limit(10);
+        if (error) throw new Error(`Failed to find the scanned order: ${error.message}`);
+        return data || [];
+      })
+    );
+
+    const matches = new Map<string, PrintOrder>();
+    for (const rows of lookups) {
+      for (const order of rows) {
+        if (matchesApmOrderIdentifier(order as PrintOrder, value)) {
+          matches.set(order.id, order as PrintOrder);
+        }
+      }
+    }
+    return [...matches.values()];
+  },
+
+  async getRecentHistoryOrders(
+    shopId: string,
+    orderSource?: PrintOrderSource
+  ): Promise<PrintOrder[]> {
     const cutoff = new Date(Date.now() - 12 * 60 * 60 * 1000).toISOString();
-    const { data, error } = await supabase
+    let query = supabase
       .from('print_orders')
       .select('*')
       .eq('shop_id', shopId)
       .in('order_status', ['Completed', 'Dismissed'])
       .gte('completed_at', cutoff)
-      .order('completed_at', { ascending: false })
-      .limit(100);
+      .order('completed_at', { ascending: false });
+    if (orderSource) {
+      query = query.eq('order_source', orderSource);
+    }
+    const { data, error } = await query.limit(100);
 
     if (error) throw error;
     return (data || []).map((order: any) => ({
@@ -5162,6 +5485,12 @@ The merchant is solely responsible for credentials assigned to their counter sta
     justification: string
   ): Promise<{ success: boolean; message: string; data?: any }> {
     try {
+      if (await this.isApmOnlyShop(shopId)) {
+        return {
+          success: false,
+          message: 'APM-only shops use one Super Admin-assigned PC and cannot request additional terminals.',
+        };
+      }
       const { data, error } = await supabase
         .from('shop_pc_requests')
         .insert({

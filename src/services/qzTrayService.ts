@@ -17,8 +17,74 @@ export interface QzTrayStatus {
   defaultPrinter?: string;
 }
 
+interface QzPrinterStatusEvent {
+  type?: string;
+  eventType?: string;
+  printerName?: string;
+  statusText?: string;
+}
+
+interface QzPrinterDetails {
+  name?: string;
+  connection?: string;
+}
+
+export interface QzPrinterPresence {
+  isOnline: boolean;
+  status: DetectedPrinter['status'];
+}
+
+const NETWORK_PRINTER_PORTS = [9100, 631, 515];
+const UNAVAILABLE_PRINTER_STATUSES = new Set([
+  'ERROR',
+  'NOT_AVAILABLE',
+  'OFFLINE',
+  'SERVER_UNKNOWN',
+  'UNKNOWN',
+  'UNMAPPED',
+]);
+
+export function getQzPrinterPresence(statuses: string[]): QzPrinterPresence {
+  const normalizedStatuses = statuses.map((status) => status.trim().toUpperCase()).filter(Boolean);
+
+  if (normalizedStatuses.length === 0) {
+    return { isOnline: false, status: 'Unknown' };
+  }
+
+  if (normalizedStatuses.some((status) => UNAVAILABLE_PRINTER_STATUSES.has(status))) {
+    return { isOnline: false, status: 'Offline' };
+  }
+
+  const reportedStatus = normalizedStatuses.find((status) => status !== 'OK');
+  if (!reportedStatus) {
+    return { isOnline: true, status: 'Ready' };
+  }
+
+  const formattedStatus = reportedStatus
+    .toLowerCase()
+    .split('_')
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+
+  return { isOnline: true, status: formattedStatus };
+}
+
+export function getPrinterHostFromPort(port?: string): string | undefined {
+  if (!port) return undefined;
+  const match = /(?:IP[_-]?)?((?:\d{1,3}\.){3}\d{1,3})/i.exec(port);
+  if (!match) return undefined;
+
+  const octets = match[1].split('.').map(Number);
+  return octets.every((octet) => octet >= 0 && octet <= 255) ? match[1] : undefined;
+}
+
+function isNetworkPrinterPort(port?: string): boolean {
+  return Boolean(port && (getPrinterHostFromPort(port) || /^(WSD|TCP|IP|LPR|NET)/i.test(port.trim())));
+}
+
 export interface QzPrintPayload {
   orderId?: string;
+  jobName?: string;
   printerName: string;
   fileName: string;
   fileUrl: string;
@@ -405,7 +471,8 @@ class QzTrayService {
     if (!this.isConnected()) {
       const ok = await this.connect(true);
       if (!ok) {
-        return this.lastPrinters;
+        this.notifyPrinters([]);
+        return [];
       }
     }
 
@@ -421,6 +488,42 @@ class QzTrayService {
 
       const physicalPrinterList = rawPrinterList.filter((name) => isPhysicalPrinter(name));
       const printerNames = includeVirtual ? rawPrinterList : physicalPrinterList;
+      let printerDetails = new Map<string, QzPrinterDetails>();
+      let printerStatuses = new Map<string, string[]>();
+      let statusCheckError: string | undefined;
+
+      try {
+        printerDetails = await this.getPrinterDetails();
+      } catch (err: any) {
+        statusCheckError = err?.message || String(err);
+        console.warn('Failed to query printer connection details via QZ Tray:', err);
+      }
+
+      try {
+        printerStatuses = await this.getPrinterStatuses();
+      } catch (err: any) {
+        statusCheckError = statusCheckError || err?.message || String(err);
+        console.warn('Failed to check printer connection status via QZ Tray:', err);
+      }
+
+      const networkPresence = new Map<string, boolean>();
+      try {
+        const networkResults = await Promise.all(
+          printerNames.map(async (name) => {
+            const key = name.toLowerCase();
+            const connection = printerDetails.get(key)?.connection;
+            if (!isNetworkPrinterPort(connection)) return undefined;
+            const host = getPrinterHostFromPort(connection);
+            return [key, host ? await this.isNetworkPrinterReachable(host) : false] as const;
+          })
+        );
+        for (const result of networkResults) {
+          if (result) networkPresence.set(result[0], result[1]);
+        }
+      } catch (err: any) {
+        statusCheckError = statusCheckError || err?.message || String(err);
+        console.warn('Failed to verify network printer connections via QZ Tray:', err);
+      }
 
       if (printerNames.length === 0) {
         this.lastError = rawPrinterList.length
@@ -433,6 +536,18 @@ class QzTrayService {
 
       const detectedPrinters: DetectedPrinter[] = printerNames.map((name) => {
         const isDefault = name === this.defaultPrinterName;
+        const key = name.toLowerCase();
+        const details = printerDetails.get(key);
+        const connection = details?.connection || '';
+        const hasNetworkPort = isNetworkPrinterPort(connection);
+        const spoolerPresence = getQzPrinterPresence(printerStatuses.get(key) || []);
+        const presence = !details
+          ? { isOnline: false, status: 'Unknown' }
+          : hasNetworkPort
+            ? networkPresence.get(key)
+              ? { isOnline: true, status: 'Ready' }
+              : { isOnline: false, status: 'Offline' }
+            : spoolerPresence;
         const upper = name.toUpperCase();
         const isWifi =
           upper.includes('WIFI') ||
@@ -441,6 +556,7 @@ class QzTrayService {
           upper.includes('WLAN') ||
           upper.includes('AIRPRINT');
         const isLan =
+          hasNetworkPort ||
           upper.includes('LAN') ||
           upper.includes('ETHERNET') ||
           upper.includes('RJ45') ||
@@ -449,7 +565,13 @@ class QzTrayService {
           upper.includes('192.168') ||
           upper.includes('10.') ||
           upper.includes('172.');
-        const isUsb = upper.includes('USB') || upper.includes('DOT4') || upper.includes('LPT');
+        const connectionUpper = connection.toUpperCase();
+        const isUsb =
+          connectionUpper.includes('USB') ||
+          connectionUpper.includes('DOT4') ||
+          upper.includes('USB') ||
+          upper.includes('DOT4') ||
+          upper.includes('LPT');
 
         let connectionType: 'USB' | 'Wi-Fi' | 'LAN' | 'Network' = 'USB';
         if (isWifi) {
@@ -469,8 +591,8 @@ class QzTrayService {
           model: name,
           hardware_id: `QZ_DEVICE_${name}`,
           connection_type: connectionType,
-          status: 'Ready',
-          is_online: true,
+          status: presence.status,
+          is_online: presence.isOnline,
           is_color: true,
           is_duplex: true,
           paper_sizes: ['A4', 'A3', 'Legal', 'Letter'],
@@ -486,7 +608,9 @@ class QzTrayService {
         };
       });
 
-      this.lastError = undefined;
+      this.lastError = statusCheckError
+        ? `Could not verify printer connection status: ${statusCheckError}`
+        : undefined;
       if (includeVirtual) {
         return detectedPrinters;
       }
@@ -495,9 +619,93 @@ class QzTrayService {
     } catch (err: any) {
       console.error('Failed to discover printers via QZ Tray:', err);
       this.lastError = `Failed to query printers: ${err?.message || err}`;
-      this.notifyStatus();
-      return this.lastPrinters;
+      this.notifyPrinters([]);
+      return [];
     }
+  }
+
+  private async getPrinterStatuses(): Promise<Map<string, string[]>> {
+    const statuses = new Map<string, string[]>();
+    const printers = qz.printers;
+    if (
+      typeof printers?.startListening !== 'function' ||
+      typeof printers?.getStatus !== 'function' ||
+      typeof printers?.setPrinterCallbacks !== 'function'
+    ) {
+      throw new Error('This QZ Tray version does not support printer status monitoring.');
+    }
+
+    printers.setPrinterCallbacks((event: QzPrinterStatusEvent) => {
+      if (
+        event?.type !== 'ACTION' ||
+        event.eventType !== 'PRINTER' ||
+        !event.printerName ||
+        !event.statusText
+      ) {
+        return;
+      }
+
+      const key = event.printerName.toLowerCase();
+      const printerStatuses = statuses.get(key) || [];
+      printerStatuses.push(event.statusText);
+      statuses.set(key, printerStatuses);
+    });
+
+    await printers.startListening(null);
+    try {
+      await printers.getStatus();
+      return statuses;
+    } finally {
+      try {
+        await printers.stopListening();
+      } catch (err) {
+        console.warn('Error stopping QZ printer status monitoring:', err);
+      }
+      printers.setPrinterCallbacks([]);
+    }
+  }
+
+  private async getPrinterDetails(): Promise<Map<string, QzPrinterDetails>> {
+    if (typeof qz.printers?.details !== 'function') {
+      throw new Error('This QZ Tray version does not support printer connection details.');
+    }
+
+    const details: QzPrinterDetails[] = await qz.printers.details();
+    if (!Array.isArray(details)) {
+      throw new Error('QZ Tray returned invalid printer connection details.');
+    }
+
+    return new Map<string, QzPrinterDetails>(
+      details
+        .filter((printer) => printer?.name)
+        .map((printer) => [printer.name!.toLowerCase(), printer] as const)
+    );
+  }
+
+  private async isNetworkPrinterReachable(host: string): Promise<boolean> {
+    const socket = qz.socket;
+    if (typeof socket?.open !== 'function' || typeof socket?.close !== 'function') {
+      throw new Error('This QZ Tray version does not support network printer checks.');
+    }
+
+    const results = await Promise.all(
+      NETWORK_PRINTER_PORTS.map(async (port) => {
+        try {
+          await socket.open(host, port);
+        } catch {
+          return undefined;
+        }
+
+        try {
+          await socket.close(host, port);
+        } catch (err) {
+          console.warn(`Failed to close printer status socket ${host}:${port}:`, err);
+        }
+        return port;
+      })
+    );
+
+    return results.some((port) => port !== undefined);
   }
 
   // Discover real Wi-Fi / LAN / USB printers specifically via QZ Tray
@@ -658,7 +866,7 @@ class QzTrayService {
         margins: customMargins,
         scaleContent: payload.scaling !== 'actual',
         rasterize: false,
-        jobName: `printOn24_${payload.orderId || jobId}`,
+        jobName: payload.jobName || `PrintOn24_${payload.orderId || 'unknown'}_${jobId}`,
       };
 
       if (selectedTray && selectedTray !== 'Auto') {
