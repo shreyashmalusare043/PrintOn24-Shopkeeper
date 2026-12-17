@@ -728,11 +728,12 @@ export const shopkeeperApi = {
     enabled: boolean;
     machineTypes: APMMachineType[];
     printerConfigs: Partial<Record<APMMachineType, string>>;
+    printerAvailability: Record<string, boolean>;
     pagePrices: Partial<Record<APMPagePriceType, number>>;
   }> {
     const { data, error } = await supabase
       .from('print_shops')
-      .select('apm_enabled, apm_machine_type, apm_printer_configs, apm_page_prices')
+      .select('apm_enabled, apm_machine_type, apm_printer_configs, apm_printer_availability, apm_page_prices')
       .eq('id', shopId)
       .maybeSingle();
 
@@ -748,6 +749,14 @@ export const shopkeeperApi = {
       if (isApmMachineType(type) && typeof printerId === 'string') {
         printerConfigs[type] = printerId;
       }
+    }
+    const storedAvailability =
+      data.apm_printer_availability && typeof data.apm_printer_availability === 'object'
+        ? (data.apm_printer_availability as Record<string, unknown>)
+        : {};
+    const printerAvailability: Record<string, boolean> = {};
+    for (const [printerId, isAvailable] of Object.entries(storedAvailability)) {
+      if (typeof isAvailable === 'boolean') printerAvailability[printerId] = isAvailable;
     }
     const storedPrices =
       data.apm_page_prices && typeof data.apm_page_prices === 'object'
@@ -786,8 +795,53 @@ export const shopkeeperApi = {
       enabled: data.apm_enabled === true,
       machineTypes: normalizeApmMachineTypes(data.apm_machine_type),
       printerConfigs,
+      printerAvailability,
       pagePrices,
     };
+  },
+
+  async setApmPrinterAvailability(
+    shopId: string,
+    printerId: string,
+    isAvailable: boolean
+  ): Promise<void> {
+    const services = await this.getApmServices(shopId);
+    if (!services.enabled || !Object.values(services.printerConfigs).includes(printerId)) {
+      throw new Error('This printer is not assigned to an enabled APM service.');
+    }
+
+    const printerAvailability = {
+      ...services.printerAvailability,
+      [printerId]: isAvailable,
+    };
+    const { data, error } = await supabase
+      .from('print_shops')
+      .update({ apm_printer_availability: printerAvailability })
+      .eq('id', shopId)
+      .select('apm_printer_availability')
+      .maybeSingle();
+    if (error) throw new Error(`Failed to update APM printer availability: ${error.message}`);
+    if (!data) throw new Error('Shop not found or APM printer availability could not be updated.');
+
+    const savedAvailability =
+      data.apm_printer_availability && typeof data.apm_printer_availability === 'object'
+        ? (data.apm_printer_availability as Record<string, unknown>)
+        : {};
+    if (savedAvailability[printerId] !== isAvailable) {
+      throw new Error('The database did not confirm the APM printer availability update.');
+    }
+  },
+
+  async getCancelledApmOrders(shopId: string): Promise<PrintOrder[]> {
+    const { data, error } = await supabase
+      .from('print_orders')
+      .select('*')
+      .eq('shop_id', shopId)
+      .eq('order_source', 'self_service')
+      .eq('order_status', 'Cancelled')
+      .order('created_at', { ascending: false });
+    if (error) throw new Error(`Failed to load cancelled APM orders: ${error.message}`);
+    return (data || []) as PrintOrder[];
   },
 
   async getApmPrinters(shopId: string): Promise<ShopPrinter[]> {
@@ -3552,7 +3606,7 @@ export const shopkeeperApi = {
         return {
           id: d.id,
           shop_id: d.shop_id,
-          printer_id: d.printer_id || d.id,
+          printer_id: d.printer_id || undefined,
           printer_name: d.printer_name || d.title || matchedPrinter?.name || 'Workshop Printer',
           print_mode: (d.print_mode as any) || (matchedPrinter?.is_color ? 'both' : 'bw'),
           current_print_count: d.current_print_count ?? (d.bw_printed_count || 0),
@@ -3583,37 +3637,39 @@ export const shopkeeperApi = {
     pageCount: number,
     isColor: boolean = false
   ): Promise<void> {
-    try {
-      const { data: reminders } = await supabase
-        .from('shop_reminders')
-        .select('*')
-        .eq('shop_id', shopId)
-        .eq('is_archived', false);
-
-      if (!reminders || reminders.length === 0) return;
-
-      const target = reminders.find(
-        (r) => r.printer_id === printerIdOrName || r.printer_name === printerIdOrName || r.id === printerIdOrName
-      ) || reminders[0];
-
-      if (!target) return;
-
-      const newCurrent = (target.current_print_count || target.bw_printed_count || 0) + pageCount;
-      const newBw = (target.bw_printed_count || 0) + (isColor ? 0 : pageCount);
-      const newColor = (target.color_printed_count || 0) + (isColor ? pageCount : 0);
-
-      await supabase
-        .from('shop_reminders')
-        .update({
-          current_print_count: newCurrent,
-          bw_printed_count: newBw,
-          color_printed_count: newColor,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', target.id);
-    } catch (e) {
-      console.warn('Failed to increment printer page count:', e);
+    if (!Number.isFinite(pageCount) || pageCount <= 0) return;
+    const { data: reminders, error: reminderError } = await supabase
+      .from('shop_reminders')
+      .select('*')
+      .eq('shop_id', shopId)
+      .eq('is_archived', false);
+    if (reminderError) {
+      throw new Error(`Failed to load printer reminder assignment: ${reminderError.message}`);
     }
+
+    const target = (reminders || []).find(
+      (reminder) =>
+        reminder.printer_id === printerIdOrName ||
+        (!reminder.printer_id && reminder.printer_name === printerIdOrName)
+    );
+    if (!target) return;
+
+    const newCurrent = (target.current_print_count || target.bw_printed_count || 0) + pageCount;
+    const newBw = (target.bw_printed_count || 0) + (isColor ? 0 : pageCount);
+    const newColor = (target.color_printed_count || 0) + (isColor ? pageCount : 0);
+    const { data, error } = await supabase
+      .from('shop_reminders')
+      .update({
+        current_print_count: newCurrent,
+        bw_printed_count: newBw,
+        color_printed_count: newColor,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', target.id)
+      .select('id')
+      .maybeSingle();
+    if (error) throw new Error(`Failed to update printer page count: ${error.message}`);
+    if (!data) throw new Error('Assigned printer reminder was not updated.');
   },
 
   async savePrinterReminder(shopId: string, reminder: Partial<PrinterReminder>): Promise<boolean> {

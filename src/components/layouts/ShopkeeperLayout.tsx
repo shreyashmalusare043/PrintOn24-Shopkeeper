@@ -98,6 +98,7 @@ const navItems: NavItem[] = [
   { to: '/printers', labelKey: 'printers', icon: Sliders },
   { to: '/printer-alerts', label: 'Printer Alerts', icon: AlertTriangle },
   { to: '/apm-services', label: 'APM Services', icon: ScanLine },
+  { to: '/apm-cancelled-orders', label: 'Cancelled APM Orders', icon: RotateCcw },
   { to: '/pricing-config', labelKey: 'pricing', icon: DollarSign },
   { to: '/memberships', labelKey: 'memberships', icon: Users },
   { to: '/feedback', labelKey: 'feedback', icon: MessageSquare },
@@ -148,11 +149,16 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
   const printerAgentUnavailableLogged = useRef(false);
   const location = useLocation();
   const navigate = useNavigate();
+  const isApmKioskDisplay =
+    location.pathname === '/apm-services' &&
+    new URLSearchParams(location.search).get('kiosk') === '1';
 
   // Enforce account status guard across all protected shopkeeper routes
   useEffect(() => {
     if (!user) {
-      navigate('/login');
+      navigate(
+        isApmKioskDisplay ? '/login?redirect=%2Fapm-services%3Fkiosk%3D1' : '/login'
+      );
       return;
     }
     if (user.status === 'disabled' || user.status === 'inactive' || user.is_active === false) {
@@ -166,7 +172,7 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
         },
       });
     }
-  }, [user, navigate, logout]);
+  }, [user, navigate, logout, isApmKioskDisplay]);
 
   useEffect(() => {
     seenPrinterAlertEvents.current.clear();
@@ -201,14 +207,9 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
             isAlertForPrinter(alert, configuredPrinter.name)
         );
         if (!printer || printer.status === 'offline' || printer.is_online === false) return;
+        if (apmServices.printerAvailability[printer.id] === false) return;
 
-        const updated = await shopkeeperApi.updatePrinterConfig(printer.id, {
-          status: 'offline',
-          is_online: false,
-        });
-        if (!updated) {
-          throw new Error(`Could not mark APM printer "${printer.name}" offline.`);
-        }
+        await shopkeeperApi.setApmPrinterAvailability(user.shop_id, printer.id, false);
         reportedApmOfflineErrors.current.delete(alertKey);
       } catch (error) {
         handledApmAlertKeys.current.delete(alertKey);
@@ -216,8 +217,8 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
           reportedApmOfflineErrors.current.add(alertKey);
           toast.error(
             error instanceof Error
-              ? `Could not set the APM printer offline: ${error.message}`
-              : 'Could not set the APM printer offline.'
+              ? `Could not set the APM service offline: ${error.message}`
+              : 'Could not set the APM service offline.'
           );
         }
       }
@@ -244,19 +245,15 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
               id: `${snapshot.machineName}|${alert.printerName}|${alert.code}|${alert.detectedAt}`,
             })).filter((alert) => !isPrinterAlertCardDismissed(alert.id))
           );
-          await Promise.all(
-            snapshot.activeAlerts.map((alert) =>
-              handleApmPrinterAlert(snapshot.machineName, alert)
-            )
-          );
+          for (const alert of snapshot.activeAlerts) {
+            await handleApmPrinterAlert(snapshot.machineName, alert);
+          }
           return;
         }
 
-        await Promise.all(
-          snapshot.activeAlerts.map((alert) =>
-            handleApmPrinterAlert(snapshot.machineName, alert)
-          )
-        );
+        for (const alert of snapshot.activeAlerts) {
+          await handleApmPrinterAlert(snapshot.machineName, alert);
+        }
 
         for (const event of [...snapshot.recentEvents].reverse()) {
           const eventKey = `${snapshot.machineName}|${event.printerName}|${event.code}|${event.transition}|${event.occurredAt}`;
@@ -348,7 +345,7 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
     queueMode === 'apm' ? 'queue:apm' : queueMode === 'counter' ? 'queue:counter' : selectedPcId;
   const visibleNavItems = navItems.filter(
     (item) =>
-      item.to !== '/apm-services' ||
+      !['/apm-services', '/apm-cancelled-orders'].includes(item.to) ||
       hasApmService
   ).filter((item) => !apmOnly || !['/pricing-config', '/memberships'].includes(item.to));
 
@@ -386,6 +383,10 @@ export const ShopkeeperLayout: React.FC<{ children: React.ReactNode }> = ({ chil
     ['/pricing-config', '/shop-pricing', '/memberships'].includes(location.pathname)
   ) {
     return <Navigate to="/apm-services" replace />;
+  }
+
+  if (isApmKioskDisplay) {
+    return <>{children}</>;
   }
 
   return (

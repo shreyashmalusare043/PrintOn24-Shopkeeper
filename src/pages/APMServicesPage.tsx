@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useLocation } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -33,20 +34,48 @@ import {
   type APMPagePriceType,
   canPrinterRunApmMachine,
   getApmPagePriceTypes,
+  isApmPrinterAvailable,
   isShopPrinterOnline,
   orderMatchesApmMachine,
 } from '@/utils/apm';
 import { computeDocumentPageStatuses, getUnprintedSubRanges } from '@/utils/printRangeUtils';
+import { waitForPrintReadyDelay } from '@/utils/printFeedback';
 
 interface APMServices {
   enabled: boolean;
   machineTypes: APMMachineType[];
   printerConfigs: Partial<Record<APMMachineType, string>>;
+  printerAvailability: Record<string, boolean>;
   pagePrices: Partial<Record<APMPagePriceType, number>>;
 }
 
+const APM_DISPLAY_BACKGROUND = "url('/display-window-background.jpeg')";
+const APM_DISPLAY_LOGO = '/images/logo/printon24-logo.png';
+
+const sortApmPrinters = (printers: ShopPrinter[]) =>
+  printers
+    .filter((printer) => isPhysicalPrinter(printer.name))
+    .sort(
+      (left, right) =>
+        (left.pc_id || '').localeCompare(right.pc_id || '') ||
+        left.name.localeCompare(right.name) ||
+        left.id.localeCompare(right.id)
+    );
+
+const APMKioskStatus: React.FC<{ message: string }> = ({ message }) => (
+  <main
+    aria-live="polite"
+    className="fixed inset-0 z-[9999] grid place-items-center bg-[#252629] bg-cover bg-center px-6 text-center text-white"
+    style={{ backgroundImage: APM_DISPLAY_BACKGROUND }}
+  >
+    <p className="rounded-xl bg-black/50 px-6 py-4 text-lg font-medium">{message}</p>
+  </main>
+);
+
 export const APMServicesPage: React.FC = () => {
   const { user, shop, pcs } = useShopkeeper();
+  const location = useLocation();
+  const kioskMode = new URLSearchParams(location.search).get('kiosk') === '1';
   const [displayStage, setDisplayStage] = useState<'idle' | 'printing' | 'complete'>('idle');
   const [returnCountdown, setReturnCountdown] = useState(6);
   const [services, setServices] = useState<APMServices | null>(null);
@@ -68,6 +97,7 @@ export const APMServicesPage: React.FC = () => {
   const displayRef = useRef<HTMLElement>(null);
   const scanLockRef = useRef(false);
   const printerRefreshErrorNotified = useRef(false);
+  const kioskAutoOpenHandled = useRef(false);
   const resetTimerRef = useRef<number | null>(null);
   const shopCode = shop?.shop_code || shop?.terminal_code || '';
   const shopQrUrl = shopCode
@@ -104,7 +134,7 @@ export const APMServicesPage: React.FC = () => {
           Object.entries(serviceData.pagePrices).map(([type, price]) => [type, String(price)])
         )
       );
-      setPrinters(shopPrinters.filter((printer) => isPhysicalPrinter(printer.name)));
+      setPrinters(sortApmPrinters(shopPrinters));
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to load APM services.';
       toast.error(message);
@@ -128,9 +158,18 @@ export const APMServicesPage: React.FC = () => {
       if (disposed || requestInProgress || document.visibilityState !== 'visible') return;
       requestInProgress = true;
       try {
-        const latestPrinters = await shopkeeperApi.getApmPrinters(shopId);
+        const [latestPrinters, latestServices] = await Promise.all([
+          shopkeeperApi.getApmPrinters(shopId),
+          shopkeeperApi.getApmServices(shopId),
+        ]);
         if (disposed) return;
-        setPrinters(latestPrinters.filter((printer) => isPhysicalPrinter(printer.name)));
+        const sortedPrinters = sortApmPrinters(latestPrinters);
+        setPrinters((previous) =>
+          JSON.stringify(previous) === JSON.stringify(sortedPrinters) ? previous : sortedPrinters
+        );
+        setServices((previous) =>
+          JSON.stringify(previous) === JSON.stringify(latestServices) ? previous : latestServices
+        );
         printerRefreshErrorNotified.current = false;
       } catch (error) {
         if (!disposed && !printerRefreshErrorNotified.current) {
@@ -231,11 +270,29 @@ export const APMServicesPage: React.FC = () => {
   const selectedPrinterForMachine = useCallback(
     (machineType: APMMachineType): ShopPrinter | undefined => {
       const printer = configuredPrinterForMachine(machineType);
-      return printer && isShopPrinterOnline(printer) ? printer : undefined;
+      return printer && isApmPrinterAvailable(printer, services?.printerAvailability || {})
+        ? printer
+        : undefined;
     },
-    [configuredPrinterForMachine]
+    [configuredPrinterForMachine, services?.printerAvailability]
   );
   const activePrinter = activeMachine ? selectedPrinterForMachine(activeMachine) : undefined;
+
+  useEffect(() => {
+    if (!kioskMode || kioskAutoOpenHandled.current || loading || !services) return;
+
+    const machineType = services.machineTypes.find((type) => selectedPrinterForMachine(type));
+    if (!machineType) return;
+
+    kioskAutoOpenHandled.current = true;
+    setDisplayStage('idle');
+    setScanStatus('');
+    setScanError(false);
+    setLastOrder(null);
+    setManualToken('');
+    scanLockRef.current = false;
+    setActiveMachine(machineType);
+  }, [kioskMode, loading, services, selectedPrinterForMachine]);
 
   useEffect(() => {
     if (!activeMachine || selectedPrinterForMachine(activeMachine)) return;
@@ -272,8 +329,14 @@ export const APMServicesPage: React.FC = () => {
   };
 
   const handlePrinterAvailabilityToggle = async (printer: ShopPrinter) => {
-    const nextStatus = isShopPrinterOnline(printer) ? 'offline' : 'online';
-    if (nextStatus === 'online') {
+    const isAvailable =
+      isShopPrinterOnline(printer) && services?.printerAvailability[printer.id] !== false;
+    const nextAvailability = !isAvailable;
+    if (nextAvailability) {
+      if (!isShopPrinterOnline(printer)) {
+        toast.error(`${printer.name} is physically offline. Reconnect it before enabling APM.`);
+        return;
+      }
       try {
         const snapshot = await fetchLocalPrinterAlertSnapshot();
         const activeBlockingAlert = snapshot.activeAlerts.find(
@@ -287,25 +350,35 @@ export const APMServicesPage: React.FC = () => {
           return;
         }
       } catch (error) {
-        console.info('Could not verify local printer alerts before enabling the APM printer:', error);
+        toast.error(
+          error instanceof Error
+            ? `Could not verify ${printer.name} before enabling APM: ${error.message}`
+            : `Could not verify ${printer.name} before enabling APM.`
+        );
+        return;
       }
     }
 
     setSavingAvailabilityPrinterId(printer.id);
     try {
-      const updated = await shopkeeperApi.updatePrinterConfig(printer.id, {
-        status: nextStatus,
-        is_online: nextStatus === 'online',
-      });
-      if (!updated) throw new Error(`Could not set ${printer.name} ${nextStatus}.`);
-      setPrinters((previous) =>
-        previous.map((configuredPrinter) =>
-          configuredPrinter.id === printer.id
-            ? { ...configuredPrinter, status: nextStatus, is_online: nextStatus === 'online' }
-            : configuredPrinter
-        )
+      if (!user?.shop_id) throw new Error('Shop is not available.');
+      await shopkeeperApi.setApmPrinterAvailability(
+        user.shop_id,
+        printer.id,
+        nextAvailability
       );
-      toast.success(`${printer.name} set ${nextStatus}.`);
+      setServices((previous) =>
+        previous
+          ? {
+              ...previous,
+              printerAvailability: {
+                ...previous.printerAvailability,
+                [printer.id]: nextAvailability,
+              },
+            }
+          : previous
+      );
+      toast.success(`APM service for ${printer.name} set ${nextAvailability ? 'online' : 'offline'}.`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Could not update APM printer status.');
     } finally {
@@ -535,6 +608,7 @@ export const APMServicesPage: React.FC = () => {
 
       let pagesToPrint = getPendingPages();
       let interruptionMessage = '';
+      let reminderCountWarningShown = false;
       setScanStatus(`Verified · printing order #${order.token_number || order.id}...`);
 
       while (pagesToPrint.length > 0) {
@@ -601,10 +675,25 @@ export const APMServicesPage: React.FC = () => {
           break;
         }
 
-        await new Promise((resolve) => window.setTimeout(resolve, 1500));
         let afterPageSnapshot: LocalPrinterAlertSnapshot | null = null;
         try {
-          afterPageSnapshot = await fetchLocalPrinterAlertSnapshot();
+          const colorMode =
+            order.config_print_type === 'Colour' || order.config_print_type === 'Color'
+              ? 'Color'
+              : 'B&W';
+          await waitForPrintReadyDelay(
+            Date.now(),
+            pageChunk.length * copies,
+            async () => {
+              afterPageSnapshot = await fetchLocalPrinterAlertSnapshot();
+              return !findBlockingPrinterAlert(
+                afterPageSnapshot,
+                printer.name,
+                dispatchStartedAt
+              );
+            },
+            colorMode
+          );
         } catch (error) {
           interruptionMessage =
             error instanceof Error
@@ -613,11 +702,9 @@ export const APMServicesPage: React.FC = () => {
           break;
         }
 
-        const blockingAlert = findBlockingPrinterAlert(
-          afterPageSnapshot,
-          printer.name,
-          dispatchStartedAt
-        );
+        const blockingAlert = afterPageSnapshot
+          ? findBlockingPrinterAlert(afterPageSnapshot, printer.name, dispatchStartedAt)
+          : null;
         if (blockingAlert) {
           try {
             const cancellation = await cancelSubmittedJobs();
@@ -630,6 +717,21 @@ export const APMServicesPage: React.FC = () => {
             interruptionMessage = `${printer.name} reported an alert: ${blockingAlert.message} The Windows print job could not be canceled: ${error instanceof Error ? error.message : 'unknown agent error'}. Verify output before retrying.`;
           }
           break;
+        }
+
+        try {
+          await shopkeeperApi.incrementPrinterPageCount(
+            order.shop_id,
+            printer.id,
+            pageChunk.length * copies,
+            /colou?r/i.test(order.config_print_type || '')
+          );
+        } catch (error) {
+          console.error('Could not update the printer page reminder count:', error);
+          if (!reminderCountWarningShown) {
+            reminderCountWarningShown = true;
+            toast.warning('Print was sent, but the printer page reminder count could not be updated.');
+          }
         }
 
         const printedAt = new Date().toISOString();
@@ -739,6 +841,10 @@ export const APMServicesPage: React.FC = () => {
   };
 
   if (loading) {
+    if (kioskMode) {
+      return <APMKioskStatus message="Starting APM display..." />;
+    }
+
     return (
       <div className="mx-auto w-full max-w-7xl p-4 text-sm text-muted-foreground md:p-6">
         Loading APM services...
@@ -747,6 +853,10 @@ export const APMServicesPage: React.FC = () => {
   }
 
   if (!services?.enabled || services.machineTypes.length === 0) {
+    if (kioskMode) {
+      return <APMKioskStatus message="APM service is not enabled for this shop." />;
+    }
+
     return (
       <div className="mx-auto w-full max-w-7xl p-4 md:p-6">
         <Card>
@@ -759,6 +869,19 @@ export const APMServicesPage: React.FC = () => {
           </CardContent>
         </Card>
       </div>
+    );
+  }
+
+  if (kioskMode && !activeMachine) {
+    const hasOnlinePrinter = services.machineTypes.some((type) => selectedPrinterForMachine(type));
+    return (
+      <APMKioskStatus
+        message={
+          hasOnlinePrinter
+            ? 'Opening APM display...'
+            : 'No online APM printer is ready for this display.'
+        }
+      />
     );
   }
 
@@ -786,7 +909,7 @@ export const APMServicesPage: React.FC = () => {
         {services.machineTypes.map((machineType) => {
           const compatiblePrinters = printers.filter(
             (printer) =>
-              isShopPrinterOnline(printer) &&
+              isApmPrinterAvailable(printer, services.printerAvailability) &&
               canPrinterRunApmMachine(printer, machineType)
           );
           const configuredPrinter = configuredPrinterForMachine(machineType);
@@ -900,7 +1023,9 @@ export const APMServicesPage: React.FC = () => {
                       <p className="truncate text-sm font-medium">{configuredPrinter.name}</p>
                       <p className="text-xs text-muted-foreground">
                         {configuredPrinter.model || configuredPrinter.connection_type} ·{' '}
-                        {isShopPrinterOnline(configuredPrinter) ? 'Online' : 'Offline'}
+                        {isApmPrinterAvailable(configuredPrinter, services.printerAvailability)
+                          ? 'Online'
+                          : 'Offline'}
                       </p>
                     </div>
                   ) : (
@@ -913,14 +1038,18 @@ export const APMServicesPage: React.FC = () => {
                       <Button
                         type="button"
                         size="sm"
-                        variant={isShopPrinterOnline(configuredPrinter) ? 'outline' : 'default'}
+                        variant={
+                          isApmPrinterAvailable(configuredPrinter, services.printerAvailability)
+                            ? 'outline'
+                            : 'default'
+                        }
                         disabled={savingAvailabilityPrinterId === configuredPrinter.id}
                         onClick={() => void handlePrinterAvailabilityToggle(configuredPrinter)}
                       >
                         <Power className="mr-1.5 h-3.5 w-3.5" />
                         {savingAvailabilityPrinterId === configuredPrinter.id
                           ? 'Saving...'
-                          : isShopPrinterOnline(configuredPrinter)
+                          : isApmPrinterAvailable(configuredPrinter, services.printerAvailability)
                             ? 'Set Offline'
                             : 'Set Online'}
                       </Button>
@@ -952,7 +1081,7 @@ export const APMServicesPage: React.FC = () => {
         ref={displayRef}
         aria-hidden={!activeMachine}
         style={{
-          backgroundImage: "url('/display-window-background.jpeg')",
+          backgroundImage: APM_DISPLAY_BACKGROUND,
           backgroundPosition: 'center',
           backgroundSize: 'cover',
           backgroundRepeat: 'no-repeat',
@@ -971,7 +1100,7 @@ export const APMServicesPage: React.FC = () => {
               <div className="relative grid h-full grid-cols-1 items-center gap-8 px-[7vw] pb-[12vh] pt-8 md:grid-cols-2 md:gap-[6vw]">
             <div className="relative z-10 mx-auto flex w-full max-w-[46rem] flex-col items-start gap-[2.4vh] text-left md:mx-0 md:w-[38vw]">
               <img
-                src="/file_00000000fa188211b6a64983e4c6a3ed.png"
+                src={APM_DISPLAY_LOGO}
                 alt="PrintOn24"
                 className="-translate-y-[1vh] h-auto w-[clamp(110px,16vw,22rem)] object-contain"
               />
@@ -1092,7 +1221,7 @@ export const APMServicesPage: React.FC = () => {
             {displayStage === 'printing' && (
               <div className="relative z-10 flex h-full flex-col items-center justify-center px-6 pb-[10vh] pt-[12vh] text-center">
                 <img
-                  src="/file_00000000fa188211b6a64983e4c6a3ed.png"
+                  src={APM_DISPLAY_LOGO}
                   alt="PrintOn24"
                   className="absolute left-[5vw] top-[3vh] h-auto w-[clamp(110px,16vw,22rem)] object-contain"
                 />
@@ -1153,7 +1282,7 @@ export const APMServicesPage: React.FC = () => {
             {displayStage === 'complete' && (
               <div className="relative z-10 flex h-full flex-col items-center justify-center gap-[2vh] px-6 pb-[10vh] pt-[12vh] text-center">
                 <img
-                  src="/file_00000000fa188211b6a64983e4c6a3ed.png"
+                  src={APM_DISPLAY_LOGO}
                   alt="PrintOn24"
                   className="absolute left-[5vw] top-[3vh] h-auto w-[clamp(110px,16vw,22rem)] object-contain"
                 />

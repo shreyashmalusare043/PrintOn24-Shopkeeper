@@ -152,6 +152,27 @@ export function isShopPrinterOnline(
   return printer.status === 'online' && printer.is_online !== false;
 }
 
+export function isApmPrinterAvailable(
+  printer: ShopPrinter,
+  availability: Readonly<Record<string, boolean>>
+): boolean {
+  return isShopPrinterOnline(printer) && availability[printer.id] !== false;
+}
+
+export function getApmReservedPrinterIds(
+  printerConfigs: Readonly<Partial<Record<APMMachineType, string>>>
+): Set<string> {
+  return new Set(Object.values(printerConfigs).filter((printerId): printerId is string => !!printerId));
+}
+
+export function excludeApmReservedPrinters(
+  printers: readonly ShopPrinter[],
+  printerConfigs: Readonly<Partial<Record<APMMachineType, string>>>
+): ShopPrinter[] {
+  const reservedPrinterIds = getApmReservedPrinterIds(printerConfigs);
+  return printers.filter((printer) => !reservedPrinterIds.has(printer.id));
+}
+
 export function orderMatchesApmMachine(
   order: Pick<PrintOrder, 'config_print_type' | 'config_sides'>,
   machineType: APMMachineType

@@ -1,29 +1,29 @@
-import React, { useState, useEffect } from 'react';
-import { Link, useNavigate, useLocation } from 'react-router-dom';
-import { useShopkeeper } from '@/contexts/ShopkeeperContext';
-import { shopkeeperApi } from '@/services/shopkeeperApi';
-import { PublicNavbar } from '@/components/public/PublicNavbar';
-import { PublicFooter } from '@/components/public/PublicFooter';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
-import { Checkbox } from '@/components/ui/checkbox';
-import { toast } from 'sonner';
 import {
-  Zap,
-  ShieldCheck,
-  MapPin,
-  Mail,
-  Lock,
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
   Eye,
   EyeOff,
-  ArrowRight,
   Info,
   KeyRound,
+  Lock,
+  Mail,
+  MapPin,
+  ShieldCheck,
   Store,
-  CheckCircle2,
-  AlertCircle,
+  Zap,
 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { toast } from 'sonner';
+import { PublicFooter } from '@/components/public/PublicFooter';
+import { PublicNavbar } from '@/components/public/PublicNavbar';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { useShopkeeper } from '@/contexts/ShopkeeperContext';
+import { shopkeeperApi } from '@/services/shopkeeperApi';
 
 // Easily editable & replaceable visual composition graphic for Login Page
 export const LOGIN_GRAPHIC_URL =
@@ -33,6 +33,16 @@ export const LoginPage: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { user, login } = useShopkeeper();
+  const loginParams = new URLSearchParams(location.search);
+  const requestedDestination = loginParams.get('redirect');
+  const kioskLoginRequested =
+    requestedDestination === '/apm-services?kiosk=1' ||
+    (requestedDestination === '/apm-services' && loginParams.get('kiosk') === '1');
+  const postLoginDestination = kioskLoginRequested
+    ? '/apm-services?kiosk=1'
+    : requestedDestination === '/apm-services'
+      ? '/apm-services'
+      : '/orders';
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -40,12 +50,12 @@ export const LoginPage: React.FC = () => {
   const [rememberMe, setRememberMe] = useState(true);
   const [loading, setLoading] = useState(false);
 
-  // If already authenticated with active shopkeeper session, route straight to Live Orders & Queue
+  // Keep the requested destination limited to the supported local kiosk route.
   useEffect(() => {
     if (user && user.shop_id) {
-      navigate('/orders', { replace: true });
+      navigate(postLoginDestination, { replace: true });
     }
-  }, [user, navigate]);
+  }, [user, navigate, postLoginDestination]);
 
   // Forgot password states
   const [forgotOpen, setForgotOpen] = useState(false);
@@ -64,10 +74,10 @@ export const LoginPage: React.FC = () => {
           toast.warning(`Signed in, but QZ printing authorization failed: ${res.qzAuthWarning}`);
         }
         toast.success(`Welcome back, ${res.user.owner_name}! Automatically signed in on trusted device.`);
-        navigate('/orders');
+        navigate(postLoginDestination, { replace: true });
       }
     });
-  }, [navigate]);
+  }, [navigate, postLoginDestination]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -87,7 +97,7 @@ export const LoginPage: React.FC = () => {
           toast.warning(`Signed in, but QZ printing authorization failed: ${res.qzAuthWarning}`);
         }
         toast.success('Welcome back to printOn24!');
-        navigate('/orders');
+        navigate(postLoginDestination, { replace: true });
       } else {
         toast.error(res.error || 'Authentication failed. Please verify your credentials.');
       }

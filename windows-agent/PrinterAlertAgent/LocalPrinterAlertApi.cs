@@ -15,6 +15,7 @@ public sealed class LocalPrinterAlertApi(
     {
         "https://printon24.in",
         "https://www.printon24.in",
+        "https://partner.printon24.in",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://localhost:4173",
